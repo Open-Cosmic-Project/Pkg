@@ -1,0 +1,107 @@
+//! sps-engine: motor de SPS (formato, firmas, instalación). La CLI de usuario (Go) lo invoca como subproceso.
+use sps_engine::{error::Error, ops, report::Reporter, sign};
+use std::{path::PathBuf, process::ExitCode};
+
+struct Args {
+    cmd: String,
+    json: bool,
+    root: PathBuf,
+    src: Option<PathBuf>,
+    out: Option<PathBuf>,
+    file: Option<PathBuf>,
+    key: Option<PathBuf>,
+    keys: Option<PathBuf>,
+    uid: Option<String>,
+    pass_env: Option<String>,
+    level: i32,
+    allow_unsigned: bool,
+    list: bool,
+    rest: Vec<String>,
+}
+
+fn parse(argv: Vec<String>) -> Result<Args, Error> {
+    let mut it = argv.into_iter();
+    let cmd = it.next().ok_or_else(|| Error("falta el subcomando (build|sign|install|remove|query|keygen)".into()))?;
+    let mut a = Args { cmd, json: false, root: PathBuf::from("/"), src: None, out: None, file: None, key: None, keys: None,
+        uid: None, pass_env: None, level: 10, allow_unsigned: false, list: false, rest: vec![] };
+    let mut only_rest = false;
+    while let Some(x) = it.next() {
+        if only_rest || !x.starts_with("--") { a.rest.push(x); continue; }
+        let mut val = |n: &str| it.next().ok_or_else(|| Error(format!("{n} necesita un valor")));
+        match x.as_str() {
+            "--" => only_rest = true,
+            "--json" => a.json = true,
+            "--allow-unsigned" => a.allow_unsigned = true,
+            "--list" => a.list = true,
+            "--root" => a.root = val("--root")?.into(),
+            "--src" => a.src = Some(val("--src")?.into()),
+            "--out" => a.out = Some(val("--out")?.into()),
+            "--file" => a.file = Some(val("--file")?.into()),
+            "--key" => a.key = Some(val("--key")?.into()),
+            "--keys" => a.keys = Some(val("--keys")?.into()),
+            "--uid" => a.uid = Some(val("--uid")?),
+            "--passphrase-env" => a.pass_env = Some(val("--passphrase-env")?),
+            "--level" => a.level = val("--level")?.parse().map_err(|_| Error("--level debe ser un entero".into()))?,
+            o => return Err(Error(format!("opción desconocida: {o}"))),
+        }
+    }
+    Ok(a)
+}
+
+fn passphrase(a: &Args) -> Result<Option<String>, Error> {
+    match &a.pass_env {
+        None => Ok(None),
+        Some(v) => std::env::var(v).map(Some).map_err(|_| Error(format!("la variable {v} no está definida"))),
+    }
+}
+
+fn run(a: Args) -> Result<(), Error> {
+    let c = ops::Ctx { root: a.root.clone(), rep: Reporter { json: a.json } };
+    let need = |o: &Option<PathBuf>, n: &str| o.clone().ok_or_else(|| Error(format!("falta {n}")));
+    match a.cmd.as_str() {
+        "build" => {
+            let key = match &a.key { Some(k) => Some((k.as_path(), passphrase(&a)?)), None => None };
+            ops::build(&c, &need(&a.src, "--src")?, &need(&a.out, "--out")?, a.level, key)
+        }
+        "sign" => {
+            let f = need(&a.file, "--file")?;
+            let (p, fp) = sign::sign_file(&f, &need(&a.key, "--key")?, passphrase(&a)?.as_deref())?;
+            c.rep.step(format!("Firma: {} (clave {fp})", p.display()));
+            Ok(())
+        }
+        "install" => {
+            if a.rest.is_empty() { return Err(Error("install necesita al menos un archivo .sps".into())); }
+            let files: Vec<PathBuf> = a.rest.iter().map(PathBuf::from).collect();
+            ops::install(&c, &files, a.keys.as_deref(), a.allow_unsigned)
+        }
+        "remove" => {
+            if a.rest.is_empty() { return Err(Error("remove necesita al menos un id".into())); }
+            ops::remove(&c, &a.rest)
+        }
+        "query" => ops::query(&c, &a.rest, a.list),
+        "keygen" => {
+            let out = need(&a.out, "--out")?;
+            std::fs::create_dir_all(&out)?;
+            let (sec, publ, fp) = sign::keygen(a.uid.as_deref().unwrap_or("SPS test <sps@localhost>"), passphrase(&a)?.as_deref())?;
+            let sp = out.join("secret.asc");
+            { use std::os::unix::fs::OpenOptionsExt; use std::io::Write;
+              std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&sp)?.write_all(sec.as_bytes())?; }
+            std::fs::write(out.join("public.asc"), publ)?;
+            c.rep.step(format!("Clave creada en {} (huella {fp})", out.display()));
+            Ok(())
+        }
+        o => Err(Error(format!("subcomando desconocido: {o}"))),
+    }
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let json = argv.iter().any(|a| a == "--json");
+    match parse(argv).and_then(run) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            Reporter { json }.error(e.0);
+            ExitCode::from(1)
+        }
+    }
+}
