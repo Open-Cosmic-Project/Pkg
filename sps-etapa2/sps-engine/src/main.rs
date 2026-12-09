@@ -1,5 +1,5 @@
 //! sps-engine: motor de SPS (formato, firmas, instalación). La CLI de usuario (Go) lo invoca como subproceso.
-use sps_engine::{error::Error, ops, report::Reporter, sign};
+use sps_engine::{error::Error, index, ops, report::Reporter, sign};
 use std::{path::PathBuf, process::ExitCode};
 
 struct Args {
@@ -11,6 +11,9 @@ struct Args {
     file: Option<PathBuf>,
     key: Option<PathBuf>,
     keys: Option<PathBuf>,
+    repo_keys: Option<PathBuf>,
+    repo: Option<String>,
+    now: Option<u64>,
     uid: Option<String>,
     pass_env: Option<String>,
     level: i32,
@@ -21,8 +24,9 @@ struct Args {
 
 fn parse(argv: Vec<String>) -> Result<Args, Error> {
     let mut it = argv.into_iter();
-    let cmd = it.next().ok_or_else(|| Error("falta el subcomando (build|sign|install|remove|query|keygen)".into()))?;
+    let cmd = it.next().ok_or_else(|| Error("falta el subcomando (build|sign|install|remove|query|keygen|sync|verify-repo)".into()))?;
     let mut a = Args { cmd, json: false, root: PathBuf::from("/"), src: None, out: None, file: None, key: None, keys: None,
+        repo_keys: None, repo: None, now: None,
         uid: None, pass_env: None, level: 10, allow_unsigned: false, list: false, rest: vec![] };
     let mut only_rest = false;
     while let Some(x) = it.next() {
@@ -39,6 +43,10 @@ fn parse(argv: Vec<String>) -> Result<Args, Error> {
             "--file" => a.file = Some(val("--file")?.into()),
             "--key" => a.key = Some(val("--key")?.into()),
             "--keys" => a.keys = Some(val("--keys")?.into()),
+            "--repo-keys" => a.repo_keys = Some(val("--repo-keys")?.into()),
+            "--repo" => a.repo = Some(val("--repo")?),
+            // SOLO PARA PRUEBAS: fija el reloj (segundos desde la época). La CLI de Go nunca debe pasarlo.
+            "--now" => a.now = Some(val("--now")?.parse().map_err(|_| Error("--now debe ser un entero".into()))?),
             "--uid" => a.uid = Some(val("--uid")?),
             "--passphrase-env" => a.pass_env = Some(val("--passphrase-env")?),
             "--level" => a.level = val("--level")?.parse().map_err(|_| Error("--level debe ser un entero".into()))?,
@@ -55,9 +63,20 @@ fn passphrase(a: &Args) -> Result<Option<String>, Error> {
     }
 }
 
+/// Anillo del REPOSITORIO (solo para firmar índices): `--repo-keys` o `<root>/etc/sps.d/repo-keys`. Nunca vacío.
+fn repo_ring(a: &Args) -> Result<sign::Keyring, Error> {
+    let p = a.repo_keys.clone().unwrap_or_else(|| a.root.join("etc/sps.d/repo-keys"));
+    let r = sign::Keyring::load(&p)?;
+    if r.is_empty() {
+        return Err(Error(format!("no hay clave del repositorio en {}", p.display())));
+    }
+    Ok(r)
+}
+
 fn run(a: Args) -> Result<(), Error> {
     let c = ops::Ctx { root: a.root.clone(), rep: Reporter { json: a.json } };
     let need = |o: &Option<PathBuf>, n: &str| o.clone().ok_or_else(|| Error(format!("falta {n}")));
+    let now = a.now.unwrap_or_else(sign::now_unix);
     match a.cmd.as_str() {
         "build" => {
             let key = match &a.key { Some(k) => Some((k.as_path(), passphrase(&a)?)), None => None };
@@ -88,6 +107,26 @@ fn run(a: Args) -> Result<(), Error> {
               std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&sp)?.write_all(sec.as_bytes())?; }
             std::fs::write(out.join("public.asc"), publ)?;
             c.rep.step(format!("Clave creada en {} (huella {fp})", out.display()));
+            Ok(())
+        }
+        // sps -Sy: `--src` = carpeta con index.json + index.json.sig recién descargados; `--repo` = nombre (main|space|mtl).
+        // Guarda en <root>/var/lib/sps/sync/<repo>/ SOLO si todo verifica; si no, lo que había queda intacto.
+        "sync" => {
+            let repo = a.repo.clone().ok_or_else(|| Error("falta --repo".into()))?;
+            if repo.is_empty() || !repo.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return Err(Error(format!("nombre de repositorio no válido: '{repo}'")));
+            }
+            let dest = a.root.join("var/lib/sps/sync").join(&repo);
+            let idx = index::sync_index(&need(&a.src, "--src")?, &repo_ring(&a)?, &dest, now)?;
+            c.rep.step(format!("Índice de '{repo}' verificado: canal {}, arch {}, {} paquete(s), vigente hasta {}",
+                idx.channel, idx.arch, idx.packages.len(), idx.expires_at));
+            Ok(())
+        }
+        // Verifica una carpeta completa (índice + todos los .sps): mirror local, CI o pruebas.
+        "verify-repo" => {
+            let devs = sign::Keyring::load(&a.keys.clone().unwrap_or_else(|| c.default_keys()))?;
+            let idx = index::verify_dir(&need(&a.src, "--src")?, &repo_ring(&a)?, &devs, now)?;
+            c.rep.step(format!("TODO CORRECTO: {} paquete(s), vigente hasta {}", idx.packages.len(), idx.expires_at));
             Ok(())
         }
         o => Err(Error(format!("subcomando desconocido: {o}"))),

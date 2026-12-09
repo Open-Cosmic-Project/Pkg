@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ type Env struct {
 	UI      *ui.UI
 	Stderr  io.Writer
 	Confirm func(prompt string) bool // nil = siempre sí (--noconfirm)
+	HTTP    *http.Client             // nil = cliente por defecto (60 s de límite); las pruebas inyectan uno propio
 }
 
 // Args convierte la orden en argumentos del motor. Devuelve (nil, error) si la orden aún no existe.
@@ -70,7 +72,15 @@ func Args(c *cli.Command, root string) ([]string, error) {
 	return nil, fmt.Errorf("operación no soportada: -%c", c.Op)
 }
 
+// soloRefrescar: ¿es exactamente "sps -Sy"? (sin paquetes, sin -u/-s/-i/-q)
+func soloRefrescar(c *cli.Command) bool {
+	return c.Op == 'S' && c.Refresh && len(c.Targets) == 0 && !c.SysUpgrade && !c.Search && !c.Info && !c.Quiet
+}
+
 func (e Env) Run(c *cli.Command, root string) error {
+	if soloRefrescar(c) {
+		return e.SyncAll(context.Background(), c, root)
+	}
 	args, err := Args(c, root)
 	if err != nil {
 		return err

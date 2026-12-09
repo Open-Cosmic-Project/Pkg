@@ -19,6 +19,7 @@ type Command struct {
 	AllowUnsigned bool
 	Key           string // clave secreta para firmar (-B)
 	Keys          string // directorio de claves de confianza (-U)
+	RepoKeys      string // directorio con la clave pública del repositorio (-S); por defecto <root>/etc/sps.d/repo-keys
 	PassEnv       string // nombre de la variable de entorno con la frase de paso
 	NoConfirm     bool
 	Help, Version bool
@@ -109,6 +110,8 @@ func Parse(args []string) (*Command, error) {
 				c.Key, err = need()
 			case "keys":
 				c.Keys, err = need()
+			case "repo-keys":
+				c.RepoKeys, err = need()
 			case "passphrase-env":
 				c.PassEnv, err = need()
 			case "allow-unsigned":
@@ -169,6 +172,9 @@ func Parse(args []string) (*Command, error) {
 	}
 	if c.Keys != "" && c.Op != 'U' && c.Op != 'S' {
 		return nil, fmt.Errorf("--keys solo es válido con -U o -S")
+	}
+	if c.RepoKeys != "" && c.Op != 'S' {
+		return nil, fmt.Errorf("--repo-keys solo es válido con -S")
 	}
 	return c, nil
 }
