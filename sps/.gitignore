@@ -1,0 +1,3 @@
+# Por temas de seguridad, no se incluyen las claves identificadoras .asc en el arbol git, pero se pueden generar con 'sps-engine gen-keys -o ~/cosmicos/pkg/sps/keys/repo/' para tener las claves listas para la compilación :D
+
+keys/repo/*.asc
