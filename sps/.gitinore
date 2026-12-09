@@ -1,3 +1,4 @@
 # el .gitignore de SPS, por temas de seguridad, no se incluyen las claves .asc identificadoras al arbol git :3
 
-./keys/repo/*.asc
+keys/repo/public.asc
+keys/repo/secret.asc
