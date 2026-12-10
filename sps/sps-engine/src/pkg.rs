@@ -120,6 +120,11 @@ pub fn read_manifest(archive: &Path) -> Result<Manifest> {
 }
 
 fn first_manifest<R: Read>(it: &mut tar::Entries<'_, R>) -> Result<Manifest> {
+    first_manifest_raw(it).map(|(m, _)| m)
+}
+
+/// Igual que `first_manifest`, pero devuelve también los bytes EXACTOS de `.SPS/manifest.json` (para comparar su hash con el índice).
+fn first_manifest_raw<R: Read>(it: &mut tar::Entries<'_, R>) -> Result<(Manifest, Vec<u8>)> {
     let mut e = match it.next() {
         Some(Ok(e)) => e,
         _ => bail!("no es un paquete .sps válido"),
@@ -134,7 +139,15 @@ fn first_manifest<R: Read>(it: &mut tar::Entries<'_, R>) -> Result<Manifest> {
     (&mut e).take(MAX_MANIFEST_BYTES).read_to_end(&mut b)?;
     let m: Manifest = serde_json::from_slice(&b).map_err(|e| crate::error::Error(format!("manifiesto corrupto: {e}")))?;
     m.validate(DEFAULT_MAX_TOTAL).map_err(|e| crate::error::Error(format!("manifiesto rechazado: {e}")))?;
-    Ok(m)
+    Ok((m, b))
+}
+
+/// Manifiesto validado + SHA-256 (hex) de sus bytes exactos.
+pub fn read_manifest_hashed(archive: &Path) -> Result<(Manifest, String)> {
+    let mut a = open_decoder(fs::File::open(archive)?)?;
+    let mut it = a.entries().map_err(|e| crate::error::Error(format!("no es un paquete .sps válido: {e}")))?;
+    let (m, raw) = first_manifest_raw(&mut it)?;
+    Ok((m, hash_reader(&mut &raw[..])?))
 }
 
 /// Instala el paquete en `dest_parent/<id>` de forma atómica. Cada archivo se verifica contra el manifiesto;

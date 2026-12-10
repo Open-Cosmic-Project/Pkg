@@ -67,7 +67,7 @@ func Args(c *cli.Command, root string) ([]string, error) {
 		}
 		return append(a, append([]string{"--"}, c.Targets...)...), nil
 	case 'S':
-		return nil, errors.New("-S/-I necesita repositorio, índice firmado y red; llega en la etapa 3")
+		return nil, errors.New("interno: -S se ejecuta con RunRepo, no con un único subcomando del motor")
 	}
 	return nil, fmt.Errorf("operación no soportada: -%c", c.Op)
 }
@@ -80,6 +80,9 @@ func soloRefrescar(c *cli.Command) bool {
 func (e Env) Run(c *cli.Command, root string) error {
 	if soloRefrescar(c) {
 		return e.SyncAll(context.Background(), c, root)
+	}
+	if c.Op == 'S' {
+		return e.RunRepo(context.Background(), c, root)
 	}
 	args, err := Args(c, root)
 	if err != nil {

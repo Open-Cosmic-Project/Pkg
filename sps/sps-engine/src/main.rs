@@ -1,5 +1,5 @@
 //! sps-engine: motor de SPS (formato, firmas, instalación). La CLI de usuario (Go) lo invoca como subproceso.
-use sps_engine::{error::Error, index, ops, report::Reporter, sign};
+use sps_engine::{error::Error, index, ops, repoops, report::Reporter, sign};
 use std::{path::PathBuf, process::ExitCode};
 
 struct Args {
@@ -13,6 +13,8 @@ struct Args {
     keys: Option<PathBuf>,
     repo_keys: Option<PathBuf>,
     repo: Option<String>,
+    repos: Vec<String>,
+    upgrade: bool,
     now: Option<u64>,
     uid: Option<String>,
     pass_env: Option<String>,
@@ -26,7 +28,7 @@ fn parse(argv: Vec<String>) -> Result<Args, Error> {
     let mut it = argv.into_iter();
     let cmd = it.next().ok_or_else(|| Error("falta el subcomando (build|sign|install|remove|query|keygen|sync|verify-repo)".into()))?;
     let mut a = Args { cmd, json: false, root: PathBuf::from("/"), src: None, out: None, file: None, key: None, keys: None,
-        repo_keys: None, repo: None, now: None,
+        repo_keys: None, repo: None, repos: vec![], upgrade: false, now: None,
         uid: None, pass_env: None, level: 10, allow_unsigned: false, list: false, rest: vec![] };
     let mut only_rest = false;
     while let Some(x) = it.next() {
@@ -44,7 +46,8 @@ fn parse(argv: Vec<String>) -> Result<Args, Error> {
             "--key" => a.key = Some(val("--key")?.into()),
             "--keys" => a.keys = Some(val("--keys")?.into()),
             "--repo-keys" => a.repo_keys = Some(val("--repo-keys")?.into()),
-            "--repo" => a.repo = Some(val("--repo")?),
+            "--repo" => { let r = val("--repo")?; a.repos.push(r.clone()); a.repo = Some(r) }
+            "--upgrade" => a.upgrade = true,
             // SOLO PARA PRUEBAS: fija el reloj (segundos desde la época). La CLI de Go nunca debe pasarlo.
             "--now" => a.now = Some(val("--now")?.parse().map_err(|_| Error("--now debe ser un entero".into()))?),
             "--uid" => a.uid = Some(val("--uid")?),
@@ -121,6 +124,15 @@ fn run(a: Args) -> Result<(), Error> {
             c.rep.step(format!("Índice de '{repo}' verificado: canal {}, arch {}, {} paquete(s), vigente hasta {}",
                 idx.channel, idx.arch, idx.packages.len(), idx.expires_at));
             Ok(())
+        }
+        // sps -S: qué se instalaría (eventos `plan`). Lee los índices guardados por -Sy y los vuelve a verificar.
+        "plan" => repoops::plan(&c, &a.repos, &repo_ring(&a)?, &a.rest, a.upgrade, now),
+        // sps -S: instala "nombre=versión" desde `--src` (la CLI dejó allí .sps y .sps.sig) tras verificarlo contra el índice.
+        "install-repo" => {
+            if a.repos.len() != 1 { return Err(Error("install-repo necesita exactamente un --repo".into())); }
+            if a.rest.is_empty() { return Err(Error("install-repo necesita al menos 'nombre=versión'".into())); }
+            let devs = sign::Keyring::load(&a.keys.clone().unwrap_or_else(|| c.default_keys()))?;
+            repoops::install_repo(&c, &a.repos[0], &need(&a.src, "--src")?, &a.rest, &repo_ring(&a)?, &devs, now)
         }
         // Verifica una carpeta completa (índice + todos los .sps): mirror local, CI o pruebas.
         "verify-repo" => {

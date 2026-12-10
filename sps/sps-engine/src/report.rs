@@ -28,6 +28,17 @@ impl Reporter {
     pub fn info(&self, m: impl AsRef<str>) { self.emit("info", m.as_ref()) }
     pub fn warn(&self, m: impl AsRef<str>) { self.emit("warn", m.as_ref()) }
     pub fn error(&self, m: impl AsRef<str>) { self.emit("error", m.as_ref()) }
+    /// Paquete que se instalaría desde un repositorio (`sps -S`). `installed` = versión instalada, si la hay.
+    pub fn plan(&self, repo: &str, e: &crate::index::Entry, installed: Option<&str>) {
+        let out = std::io::stdout();
+        let mut o = out.lock();
+        if self.json {
+            let _ = writeln!(o, "{}", json!({"t":"plan","repo":repo,"id":e.name,"version":e.version,"file":e.file,
+                "size":e.size,"developer":e.developer,"installed":installed}));
+        } else {
+            let _ = writeln!(o, "{repo}/{} {}", e.name, e.version);
+        }
+    }
     /// Registro estructurado de un paquete instalado (para -Q).
     pub fn package(&self, rec: &crate::db::Record, extra_files: Option<&[String]>) {
         let out = std::io::stdout();

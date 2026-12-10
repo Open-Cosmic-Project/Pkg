@@ -6,3 +6,4 @@ pub mod pkg;
 pub mod report;
 pub mod sign;
 pub mod ops;
+pub mod repoops;

@@ -25,6 +25,11 @@ type Event struct {
 	ArchiveSHA256 string   `json:"archive_sha256"`
 	Signer        string   `json:"signer"`
 	Files         []string `json:"files"`
+	Repo          string   `json:"repo"`
+	File          string   `json:"file"`
+	Size          uint64   `json:"size"`
+	Developer     string   `json:"developer"`
+	Installed     string   `json:"installed"`
 }
 
 // Locate busca el motor: $SPS_ENGINE, junto al ejecutable y, por último, /usr/libexec/sps.
