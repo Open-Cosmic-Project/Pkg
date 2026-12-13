@@ -69,13 +69,37 @@ pub fn valid_arch(a: &str) -> Result<()> {
     Ok(())
 }
 
+/// Límites de ruta (Linux: NAME_MAX 255 por componente, PATH_MAX 4096).
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_COMPONENT_BYTES: usize = 255;
+
+/// Caracteres de formato Unicode invisibles o que reordenan el texto (bidi, ancho cero, BOM):
+/// permiten que "evil.sps" se vea como otro nombre en una terminal o un log.
+fn is_spoof_char(c: char) -> bool {
+    matches!(c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x2069 | 0xFEFF)
+}
+
+/// Clave de equivalencia de una ruta: dos rutas con la misma clave serían "la misma" en un sistema de
+/// archivos que ignore mayúsculas (FAT del ESP, medios externos). El manifiesto no puede contener ambas.
+pub fn path_fold(p: &str) -> String {
+    p.to_lowercase()
+}
+
 /// Ruta relativa, normalizada y sin escapes, dentro del paquete.
 pub fn valid_path(p: &str) -> Result<()> {
     if p.is_empty() || p == "." {
         bail!("ruta vacía");
     }
+    if p.len() > MAX_PATH_BYTES {
+        bail!("ruta demasiado larga ({} bytes)", p.len());
+    }
     if p.contains('\0') || p.contains('\\') {
         bail!("ruta con caracteres no permitidos: {p:?}");
+    }
+    // Sin caracteres de control (saltos de línea, ESC...) ni de reordenado/ancho cero: se imprimen en
+    // terminales y logs y se pasan a otras herramientas.
+    if p.chars().any(|c| c.is_control() || is_spoof_char(c)) {
+        bail!("ruta con caracteres de control o invisibles: {p:?}");
     }
     if p.starts_with('/') {
         bail!("ruta absoluta no permitida: {p:?}");
@@ -84,8 +108,13 @@ pub fn valid_path(p: &str) -> Result<()> {
         if c.is_empty() || c == "." || c == ".." {
             bail!("ruta con componente no permitido: {p:?}");
         }
+        if c.len() > MAX_COMPONENT_BYTES {
+            bail!("componente de ruta demasiado largo en {p:?}");
+        }
     }
-    if p == ".SPS" || p.starts_with(".SPS/") {
+    // Reservado sin distinguir mayúsculas: ".SPS", ".sps", ".Sps/..." son el mismo espacio de nombres
+    // en un sistema de archivos que ignore mayúsculas.
+    if p.eq_ignore_ascii_case(".sps") || p.get(..5).is_some_and(|h| h.eq_ignore_ascii_case(".sps/")) {
         bail!("ruta reservada: {p:?}");
     }
     Ok(())
@@ -100,11 +129,15 @@ impl Manifest {
         valid_version(&self.version)?;
         valid_arch(&self.arch)?;
         let mut kinds: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut folded: BTreeMap<String, &str> = BTreeMap::new();
         let mut total: u64 = 0;
         for f in &self.files {
             valid_path(&f.path)?;
             if kinds.insert(&f.path, &f.kind).is_some() {
                 bail!("ruta duplicada en el manifiesto: {:?}", f.path);
+            }
+            if let Some(other) = folded.insert(path_fold(&f.path), f.path.as_str()) {
+                bail!("rutas equivalentes ignorando mayúsculas: {other:?} y {:?}", f.path);
             }
             match f.kind.as_str() {
                 "dir" => {
@@ -138,5 +171,40 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn rutas_rechazadas() {
+        for p in ["a/../b", "/abs", "a//b", "a/./b", "a\\b", "a\0b", "nl\nx", "esc\x1b[31m", "x\u{202e}gnp.exe", "z\u{200b}w", ".SPS/x", ".sps/x", ".Sps", ".sPs/m"] {
+            assert!(valid_path(p).is_err(), "debía rechazar {p:?}");
+        }
+        assert!(valid_path(&"a".repeat(256)).is_err());
+        assert!(valid_path(&format!("{}/b", "a".repeat(2100)).repeat(3)).is_err());
+    }
+
+    #[test]
+    fn rutas_aceptadas() {
+        for p in ["usr/bin/sps", "usr/lib/libx.so.1", "share/ñandú/ícono.png", ".config/x", "a-b_c+d~e"] {
+            assert!(valid_path(p).is_ok(), "debía aceptar {p:?}");
+        }
+    }
+
+    #[test]
+    fn equivalentes_por_mayusculas() {
+        let mk = |paths: &[&str]| Manifest {
+            format: FORMAT_VERSION,
+            id: "x".into(),
+            version: "1".into(),
+            arch: "any".into(),
+            files: paths.iter().map(|p| FileEntry { path: (*p).into(), kind: "dir".into(), size: 0, sha256: String::new(), mode: 0o755 }).collect(),
+            meta: BTreeMap::new(),
+        };
+        assert!(mk(&["Foo", "foo"]).validate(1 << 20).is_err());
+        assert!(mk(&["foo", "bar"]).validate(1 << 20).is_ok());
     }
 }
