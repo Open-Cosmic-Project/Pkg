@@ -19,6 +19,7 @@ type Event struct {
 	T             string   `json:"t"`
 	Msg           string   `json:"msg"`
 	ID            string   `json:"id"`
+	PackageKind   string   `json:"package_kind"`
 	Version       string   `json:"version"`
 	Arch          string   `json:"arch"`
 	InstalledUnix uint64   `json:"installed_unix"`

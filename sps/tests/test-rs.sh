@@ -28,23 +28,34 @@ gpg --batch --armor --export "$REPO" > "$W/repokeys/repo.asc"
 i=0; for d in $DEV1 $DEV2 $DEV3 $DEV4 $DEV5; do i=$((i+1)); gpg --batch --armor --export "$d" > "$W/pub/d$i.asc"; done
 mkdir "$W/pool"
 psql -X -q -c "insert into developers(name,fingerprint) select 'd'||n, f from (values (1,'$DEV1'),(2,'$DEV2'),(3,'$DEV3'),(4,'$DEV4'),(5,'$DEV5')) v(n,f)"
-mkpkg() { # nombre devfpr signkey
+mkpkg() { # nombre devfpr signkey [tipo=app]
   local f="$1-1.0-arm64.sps"; head -c 3000 /dev/urandom > "$W/pool/$f"
   gpg --batch --local-user "$3" --detach-sign --output "$W/pool/$f.sig" "$W/pool/$f" 2>/dev/null
   local sh; sh="$(sha256sum "$W/pool/$f" | cut -d' ' -f1)"
-  psql -X -q -v ON_ERROR_STOP=1 -c "insert into packages(name,repo) values ('$1','main')" -c "insert into package_versions(package_id,developer_id,version,channel,arch,filename,size_bytes,sha256,manifest_sha256,published) select p.id,d.id,'1.0','nebula','arm64','$f',3000,'$sh','$sh',true from packages p, developers d where p.name='$1' and d.fingerprint='$2'"
+  psql -X -q -v ON_ERROR_STOP=1 -c "insert into packages(name,repo,package_kind) values ('$1','main','${4:-app}')" -c "insert into package_versions(package_id,developer_id,version,channel,arch,filename,size_bytes,sha256,manifest_sha256,published) select p.id,d.id,'1.0','nebula','arm64','$f',3000,'$sh','$sh',true from packages p, developers d where p.name='$1' and d.fingerprint='$2'"
 }
 V() { "$BIN" verify-repo --src "$1" --repo-keys "$W/repokeys" --keys "$W/pub" "${@:2}"; }
 exp_fail() { local n="$1"; shift; if "$@" >"$W/o" 2>&1; then echo "FALLO: '$n' debió rechazarse"; cat "$W/o"; exit 1; else echo "ok  rechazado -> $n: $(tail -1 "$W/o")"; fi; }
 mkpkg uno "$DEV1" "$DEV1"; mkpkg dos "$DEV2" "$DEV2"; mkpkg cuatro "$DEV4" "${SUB4}!"
+mkpkg herr "$DEV1" "$DEV1" tool; mkpkg biblio "$DEV2" "$DEV2" library
 "$here/repo-export.sh" nebula main arm64 "$W/pool" "$W/out" >/dev/null; "$here/repo-sign.sh" "$W/out" "$REPO" >/dev/null
 echo "== camino feliz (incluye firma hecha con SUBCLAVE)"; V "$W/out"
+echo "== tipos: cada paquete queda en la carpeta de su tipo"
+for pair in uno:apps herr:tools biblio:libs; do [ -f "$W/out/${pair#*:}/${pair%:*}-1.0-arm64.sps" ] || { echo "FALLO: ${pair%:*} no está en ${pair#*:}/"; exit 1; }; done
+jq -e '.format==2 and ([.packages[]|select(.name=="herr")|.package_kind]==["tool"]) and ([.packages[]|select(.name=="biblio")|.package_kind]==["library"])' "$W/out/index.json" >/dev/null && echo "ok  índice formato 2 con package_kind"
 echo "== negativos"
-cp -r "$W/out" "$W/a"; printf x >> "$W/a/uno-1.0-arm64.sps";                       exp_fail "paquete con 1 byte de más" V "$W/a"
-cp -r "$W/out" "$W/b"; head -c 3000 /dev/urandom > "$W/b/uno-1.0-arm64.sps";       exp_fail "paquete del mismo tamaño, otro contenido" V "$W/b"
+cp -r "$W/out" "$W/k1"; mv "$W/k1/tools/herr-1.0-arm64.sps" "$W/k1/apps/"; mv "$W/k1/tools/herr-1.0-arm64.sps.sig" "$W/k1/apps/"; exp_fail "herramienta en la carpeta de apps" V "$W/k1"
+cp -r "$W/out" "$W/k2"; jq '.packages += [(.packages[]|select(.name=="uno")|.package_kind="tool")]' "$W/k2/index.json" > "$W/k2/i.json" && mv "$W/k2/i.json" "$W/k2/index.json"
+gpg --batch --yes --local-user "$REPO" --detach-sign --output "$W/k2/index.json.sig" "$W/k2/index.json"; exp_fail "mismo nombre como app y como tool (índice bien firmado)" V "$W/k2"
+cp -r "$W/out" "$W/k3"; jq '(.packages[]|select(.name=="uno")|.package_kind)="daemon"' "$W/k3/index.json" > "$W/k3/i.json" && mv "$W/k3/i.json" "$W/k3/index.json"
+gpg --batch --yes --local-user "$REPO" --detach-sign --output "$W/k3/index.json.sig" "$W/k3/index.json"; exp_fail "tipo desconocido en el índice" V "$W/k3"
+cp -r "$W/out" "$W/k4"; jq '.format=1 | .packages|=map(del(.package_kind))' "$W/k4/index.json" > "$W/k4/i.json" && mv "$W/k4/i.json" "$W/k4/index.json"
+gpg --batch --yes --local-user "$REPO" --detach-sign --output "$W/k4/index.json.sig" "$W/k4/index.json"; exp_fail "índice formato 1 (sin package_kind)" V "$W/k4"
+cp -r "$W/out" "$W/a"; printf x >> "$W/a/apps/uno-1.0-arm64.sps";                       exp_fail "paquete con 1 byte de más" V "$W/a"
+cp -r "$W/out" "$W/b"; head -c 3000 /dev/urandom > "$W/b/apps/uno-1.0-arm64.sps";       exp_fail "paquete del mismo tamaño, otro contenido" V "$W/b"
 cp -r "$W/out" "$W/c"; sed -i 's/"uno"/"unx"/' "$W/c/index.json";                  exp_fail "índice alterado" V "$W/c"
 exp_fail "índice caducado" V "$W/out" --now $(( $(date +%s) + 10*86400 ))
-cp -r "$W/out" "$W/d"; cp "$W/pool/dos-1.0-arm64.sps.sig" "$W/d/uno-1.0-arm64.sps.sig"; exp_fail "firma de otro desarrollador" V "$W/d"
+cp -r "$W/out" "$W/d"; cp "$W/pool/dos-1.0-arm64.sps.sig" "$W/d/apps/uno-1.0-arm64.sps.sig"; exp_fail "firma de otro desarrollador" V "$W/d"
 mkdir "$W/pub2"; cp "$W/pub/d2.asc" "$W/pub/d4.asc" "$W/pub2/"
 exp_fail "desarrollador desconocido" "$BIN" verify-repo --src "$W/out" --repo-keys "$W/repokeys" --keys "$W/pub2"
 cp -r "$W/out" "$W/e"; gpg --batch --yes --local-user "$DEV1" --detach-sign --output "$W/e/index.json.sig" "$W/e/index.json"; exp_fail "índice firmado por clave de desarrollador" V "$W/e"

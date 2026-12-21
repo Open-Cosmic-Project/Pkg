@@ -78,7 +78,7 @@ fn evil(m: &Manifest, ents: &[Raw]) -> (TempDir, PathBuf) {
 }
 
 fn fe(path: &str, data: &str) -> FileEntry { FileEntry { path: path.into(), kind: "file".into(), mode: 0o644, size: data.len() as u64, sha256: sha(data) } }
-fn man(files: Vec<FileEntry>) -> Manifest { Manifest { format: 1, id: "mal".into(), version: "1".into(), arch: "any".into(), meta: Default::default(), files } }
+fn man(files: Vec<FileEntry>) -> Manifest { Manifest { format: 1, id: "mal".into(), package_kind: "app".into(), version: "1".into(), arch: "any".into(), meta: Default::default(), files } }
 const REG: tar::EntryType = tar::EntryType::Regular;
 
 #[test]
@@ -298,4 +298,73 @@ fn dir_modes_are_masked() {
     let dest = TempDir::new().unwrap();
     pkg::extract(&pk, dest.path()).unwrap();
     assert_eq!(fs::metadata(dest.path().join("dmodo/d")).unwrap().permissions().mode() & 0o777, 0o755);
+}
+
+// ---- tipos de paquete (app / tool / library) ----
+
+fn mk_kind_src(id: &str, version: &str, extra: &str) -> TempDir {
+    let d = TempDir::new().unwrap();
+    fs::create_dir_all(d.path().join("bin")).unwrap();
+    fs::write(d.path().join("bin/x"), "#!/bin/sh\necho x\n").unwrap();
+    set_mode(&d.path().join("bin/x"), 0o755);
+    fs::write(d.path().join(INPUT_NAME), format!(r#"{{"id":"{id}","version":"{version}","arch":"any"{extra}}}"#)).unwrap();
+    d
+}
+
+fn build_and_install(root: &Path, src: &Path) -> sps_engine::error::Result<PathBuf> {
+    let out = TempDir::new().unwrap();
+    let (p, _) = pkg::build(src, out.path(), 3)?;
+    let keep = root.join("_paquetes");
+    fs::create_dir_all(&keep)?;
+    let dst = keep.join(p.file_name().unwrap());
+    fs::copy(&p, &dst)?;
+    ops::install(&ctx(root), &[dst.clone()], None, true)?;
+    Ok(dst)
+}
+
+#[test]
+fn tool_se_instala_en_usr_apps_tools_y_se_elimina_de_ahi() {
+    let root = TempDir::new().unwrap();
+    let src = mk_kind_src("fastfetch", "2.0", r#","package_kind":"tool","tool_class":"system-info","declared_permissions":["system.info.read"]"#);
+    build_and_install(root.path(), src.path()).unwrap();
+    assert!(root.path().join("usr/apps/tools/fastfetch/bin/x").is_file());
+    assert!(!root.path().join("usr/apps/fastfetch").exists(), "no debe quedar como app");
+    let db = fs::read_to_string(root.path().join("var/lib/sps/local.json")).unwrap();
+    assert!(db.contains(r#""package_kind": "tool""#), "{db}");
+    ops::remove(&ctx(root.path()), &["fastfetch".to_string()]).unwrap();
+    assert!(!root.path().join("usr/apps/tools/fastfetch").exists());
+}
+
+#[test]
+fn biblioteca_va_a_libs_y_app_sigue_en_usr_apps() {
+    let root = TempDir::new().unwrap();
+    build_and_install(root.path(), mk_kind_src("libfoo", "1.0", r#","package_kind":"library""#).path()).unwrap();
+    build_and_install(root.path(), mk_kind_src("camara", "1.0", r#","app_class":"camera""#).path()).unwrap();
+    assert!(root.path().join("usr/apps/libs/libfoo/bin/x").is_file());
+    assert!(root.path().join("usr/apps/camara/bin/x").is_file(), "sin package_kind se toma app, como siempre");
+}
+
+#[test]
+fn rechazos_al_construir() {
+    let out = TempDir::new().unwrap();
+    // biblioteca con permisos
+    let lib = mk_kind_src("libbad", "1", r#","package_kind":"library","declared_permissions":["red"]"#);
+    assert!(pkg::build(lib.path(), out.path(), 3).is_err());
+    // clase de otro tipo
+    let t = mk_kind_src("tbad", "1", r#","package_kind":"tool","app_class":"camera""#);
+    assert!(pkg::build(t.path(), out.path(), 3).is_err());
+    // tipo desconocido, tipo que no es texto, nombre reservado
+    assert!(pkg::build(mk_kind_src("k1", "1", r#","package_kind":"daemon""#).path(), out.path(), 3).is_err());
+    assert!(pkg::build(mk_kind_src("k2", "1", r#","package_kind":3"#).path(), out.path(), 3).is_err());
+    assert!(pkg::build(mk_kind_src("tools", "1", "").path(), out.path(), 3).is_err());
+}
+
+#[test]
+fn cambiar_de_tipo_en_una_actualizacion_se_rechaza() {
+    let root = TempDir::new().unwrap();
+    build_and_install(root.path(), mk_kind_src("algo", "1.0", "").path()).unwrap();
+    let err = build_and_install(root.path(), mk_kind_src("algo", "2.0", r#","package_kind":"tool""#).path());
+    assert!(err.is_err(), "app -> tool debe rechazarse");
+    assert!(root.path().join("usr/apps/algo/bin/x").is_file(), "la versión anterior se conserva");
+    assert!(!root.path().join("usr/apps/tools/algo").exists());
 }

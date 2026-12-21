@@ -18,8 +18,13 @@ create table if not exists packages (
   name       text not null unique check (name ~ '^[a-z0-9][a-z0-9._-]*$'),
   repo       text not null check (repo in ('main', 'space', 'mtl')),
   tag        text not null default 'app',      -- system | bancario | app ... (clase de app del Manifest)
+  -- tipo de paquete: app (sandbox de app), tool (utilidad de terminal) o library (sin permisos propios).
+  -- El nombre es único en todo el catálogo: una app y una herramienta no pueden llamarse igual.
+  package_kind text not null default 'app' check (package_kind in ('app', 'tool', 'library')),
   created_at timestamptz not null default now()
 );
+-- Bases creadas antes de existir package_kind: se añade la columna (los paquetes que ya había quedan como 'app').
+alter table packages add column if not exists package_kind text not null default 'app' check (package_kind in ('app', 'tool', 'library'));
 
 create table if not exists package_versions (
   id              serial primary key,
@@ -42,7 +47,7 @@ create table if not exists package_versions (
 create or replace function export_index(p_channel text, p_repo text, p_arch text, p_valid_hours integer default 168)
 returns jsonb language sql stable as $$
   select jsonb_build_object(
-    'format', 1,
+    'format', 2,
     'channel', p_channel,
     'repo', p_repo,
     'arch', p_arch,
@@ -51,7 +56,7 @@ returns jsonb language sql stable as $$
     'revoked_keys', coalesce((select jsonb_agg(fingerprint order by fingerprint) from developers where status <> 'active'), '[]'::jsonb),
     'packages', coalesce((
       select jsonb_agg(jsonb_build_object(
-               'name', p.name, 'version', v.version, 'file', v.filename, 'size', v.size_bytes,
+               'name', p.name, 'package_kind', p.package_kind, 'version', v.version, 'file', v.filename, 'size', v.size_bytes,
                'sha256', v.sha256, 'manifest_sha256', v.manifest_sha256,
                'tag', p.tag, 'developer', d.fingerprint) order by p.name, v.version)
         from package_versions v

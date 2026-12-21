@@ -85,6 +85,11 @@ pub fn plan(c: &Ctx, repos: &[String], ring: &sign::Keyring, targets: &[String],
         let (n, v) = split_target(t)?;
         let (repo, e) = resolve(&idxs, n, v)?;
         if !seen.insert(e.name.clone()) { continue; }
+        if let Some(r) = db.get(n) {
+            if r.package_kind != e.package_kind {
+                bail!("'{n}' está instalado como {} y el repositorio lo ofrece como {}: elimínelo antes", r.package_kind, e.package_kind);
+            }
+        }
         let inst = db.get(n).map(|r| r.version.as_str());
         match inst {
             Some(iv) if iv == e.version => c.rep.warn(format!("{n} {iv} ya está instalado: se reinstalará")),
@@ -136,6 +141,10 @@ pub fn install_repo(c: &Ctx, repo: &str, dir: &Path, targets: &[String], repo_ri
         if m.id != e.name || m.version != e.version {
             bail!("{}: el manifiesto ({} {}) no coincide con el índice ({} {})", e.file, m.id, m.version, e.name, e.version);
         }
+        // El tipo manda en el manifiesto firmado: si la mirror movió el archivo a otra carpeta o el índice dice otra cosa, se rechaza.
+        if m.package_kind != e.package_kind {
+            bail!("{}: el manifiesto dice {} y el índice dice {}", e.file, m.package_kind, e.package_kind);
+        }
         if m.arch != "any" && m.arch != idx.arch {
             bail!("{}: el paquete es para {} y el repositorio es {}", e.file, m.arch, idx.arch);
         }
@@ -144,15 +153,19 @@ pub fn install_repo(c: &Ctx, repo: &str, dir: &Path, targets: &[String], repo_ri
         }
         let mut db = Db::open(&c.db_path())?;
         match db.get(&m.id) {
+            Some(old) if old.package_kind != m.package_kind => {
+                bail!("{} cambió de tipo ({} -> {}): elimínelo antes de instalar la nueva versión", m.id, old.package_kind, m.package_kind)
+            }
             Some(old) => c.rep.section(format!("Actualizando {} {} -> {}", m.id, old.version, m.version)),
-            None => c.rep.section(format!("Instalando {} {}", m.id, m.version)),
+            None => c.rep.section(format!("Instalando {} {} ({})", m.id, m.version, m.package_kind)),
         }
-        pkg::extract(tf.path(), &c.apps_dir())?;
+        let dest = c.kind_dir(&m.package_kind);
+        pkg::extract(tf.path(), &dest)?;
         let sum = pkg::hash_file(tf.path())?;
         let now_u = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        db.put(Record { id: m.id.clone(), version: m.version.clone(), arch: m.arch.clone(), archive_sha256: sum,
+        db.put(Record { id: m.id.clone(), package_kind: m.package_kind.clone(), version: m.version.clone(), arch: m.arch.clone(), archive_sha256: sum,
             signer: e.developer.to_ascii_uppercase(), installed_unix: now_u })?;
-        c.rep.step(format!("{} {} instalado en {}", m.id, m.version, c.apps_dir().join(&m.id).display()));
+        c.rep.step(format!("{} {} instalado en {}", m.id, m.version, dest.join(&m.id).display()));
     }
     Ok(())
 }

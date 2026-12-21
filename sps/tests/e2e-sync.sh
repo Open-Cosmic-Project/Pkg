@@ -7,7 +7,7 @@ pids=(); trap 'kill "${pids[@]}" 2>/dev/null || true; rm -rf "$W"' EXIT
 gpg --batch --quiet --passphrase '' --quick-generate-key 'Repo <r@t>' ed25519 sign 1y 2>/dev/null
 FPR="$(gpg --batch --with-colons --list-keys Repo | awk -F: '/^fpr:/{print $10; exit}')"
 mkidx() { # dir generated expires
-  mkdir -p "$1"; jq -n --arg g "$2" --arg e "$3" '{format:1,channel:"nebula",repo:"main",arch:"arm64",generated_at:$g,expires_at:$e,revoked_keys:[],packages:[]}' > "$1/index.json"
+  mkdir -p "$1"; jq -n --arg g "$2" --arg e "$3" '{format:2,channel:"nebula",repo:"main",arch:"arm64",generated_at:$g,expires_at:$e,revoked_keys:[],packages:[]}' > "$1/index.json"
   gpg --batch --yes --local-user "$FPR" --detach-sign --output "$1/index.json.sig" "$1/index.json"
 }
 A="$W/mirA/pkg/nebula/main/arm64"; B="$W/mirB/pkg/nebula/main/arm64"; OLD="$W/old"

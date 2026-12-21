@@ -27,7 +27,12 @@ fn read_input(p: &Path) -> Result<Manifest> {
         }
     };
     let (id, version, arch) = (take("id")?, take("version")?, take("arch")?);
-    Ok(Manifest { format: FORMAT_VERSION, id, version, arch, meta: obj.into_iter().collect(), files: vec![] })
+    let package_kind = match obj.remove("package_kind") {
+        None => default_kind(),
+        Some(serde_json::Value::String(s)) => s,
+        Some(_) => bail!("{INPUT_NAME}: package_kind debe ser un texto (app, tool o library)"),
+    };
+    Ok(Manifest { format: FORMAT_VERSION, id, package_kind, version, arch, meta: obj.into_iter().collect(), files: vec![] })
 }
 
 fn walk(base: &Path, rel: &str, out: &mut Vec<FileEntry>) -> Result<()> {

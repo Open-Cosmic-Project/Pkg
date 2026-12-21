@@ -33,7 +33,7 @@ impl Reporter {
         let out = std::io::stdout();
         let mut o = out.lock();
         if self.json {
-            let _ = writeln!(o, "{}", json!({"t":"plan","repo":repo,"id":e.name,"version":e.version,"file":e.file,
+            let _ = writeln!(o, "{}", json!({"t":"plan","repo":repo,"id":e.name,"package_kind":e.package_kind,"version":e.version,"file":e.file,
                 "size":e.size,"developer":e.developer,"installed":installed}));
         } else {
             let _ = writeln!(o, "{repo}/{} {}", e.name, e.version);
@@ -44,7 +44,7 @@ impl Reporter {
         let out = std::io::stdout();
         let mut o = out.lock();
         if self.json {
-            let _ = writeln!(o, "{}", json!({"t":"pkg","id":rec.id,"version":rec.version,"arch":rec.arch,
+            let _ = writeln!(o, "{}", json!({"t":"pkg","id":rec.id,"package_kind":rec.package_kind,"version":rec.version,"arch":rec.arch,
                 "installed_unix":rec.installed_unix,"archive_sha256":rec.archive_sha256,"signer":rec.signer,
                 "files":extra_files}));
         } else if let Some(fs) = extra_files {

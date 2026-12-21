@@ -14,6 +14,20 @@ import (
 
 var fileRe = regexp.MustCompile(`^[A-Za-z0-9_+-][A-Za-z0-9._+-]*\.sps$`)
 
+// kindDir es la carpeta de la mirror para cada tipo de paquete: pkg/<canal>/<repo>/<arch>/<carpeta>/.
+// Solo decide DÓNDE descargar; el tipo que manda es el del manifiesto firmado y el motor comprueba que coincida.
+func kindDir(kind string) (string, error) {
+	switch kind {
+	case "app":
+		return "apps", nil
+	case "tool":
+		return "tools", nil
+	case "library":
+		return "libs", nil
+	}
+	return "", fmt.Errorf("tipo de paquete desconocido %q", kind)
+}
+
 // RunRepo implementa -S <paquetes>, -Sy <paquetes>, -Su y -Syu.
 // Flujo: (-y: sincronizar) -> el motor planifica desde los índices ya verificados -> se confirma -> se descargan
 // los .sps y sus firmas a un directorio privado -> el motor verifica todo y solo entonces instala.
@@ -71,11 +85,15 @@ func (e Env) RunRepo(ctx context.Context, c *cli.Command, root string) error {
 		if p.Installed != "" {
 			old = " (instalado: " + p.Installed + ")"
 		}
-		e.UI.Raw("  %s/%s %s%s", p.Repo, p.ID, p.Version, old)
-		total += p.Size
-		if !fileRe.MatchString(p.File) || p.Size == 0 {
+		if _, err := kindDir(p.PackageKind); err != nil || !fileRe.MatchString(p.File) || p.Size == 0 {
 			return fmt.Errorf("el motor devolvió un plan no válido para %s", p.ID)
 		}
+		tipo := ""
+		if p.PackageKind != "app" {
+			tipo = " [" + p.PackageKind + "]"
+		}
+		e.UI.Raw("  %s/%s %s%s%s", p.Repo, p.ID, p.Version, tipo, old)
+		total += p.Size
 	}
 	e.UI.Info("Descarga: %.1f KiB", float64(total)/1024)
 	if e.Confirm != nil && !e.Confirm("¿Continuar con la instalación?") {
@@ -119,7 +137,11 @@ func (e Env) installFromRepo(ctx context.Context, c *cli.Command, root, cache st
 				}
 				defer os.RemoveAll(tmp)
 				e.UI.Step("Descargando %s", it.File)
-				base := fmt.Sprintf("%s/pkg/%s/%s/%s", s, cfg.Channel, repo, cfg.Arch)
+				kd, err := kindDir(it.PackageKind)
+				if err != nil {
+					return err
+				}
+				base := fmt.Sprintf("%s/pkg/%s/%s/%s/%s", s, cfg.Channel, repo, cfg.Arch, kd)
 				// El tope es el tamaño que declara el índice firmado: una mirror no puede mandarnos más.
 				b, err := fetch(ctx, hc, base+"/"+it.File, int64(it.Size))
 				if err != nil {

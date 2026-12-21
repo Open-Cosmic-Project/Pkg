@@ -6,6 +6,44 @@ use std::collections::BTreeMap;
 pub const MANIFEST_PATH: &str = ".SPS/manifest.json";
 pub const INPUT_NAME: &str = "manifest.in.json";
 pub const FORMAT_VERSION: u32 = 1;
+
+/// Tipos de paquete. `app` corre con sandbox de app (su `app_class`), `tool` es una utilidad de terminal
+/// (su `tool_class`) y `library` es código que carga otro programa: no tiene permisos propios, hereda los del consumidor.
+pub const KINDS: [&str; 3] = ["app", "tool", "library"];
+
+/// Nombres que un paquete no puede usar: son carpetas del propio almacén (`/usr/apps/tools`, `/usr/apps/libs`) o
+/// quedan reservadas para exponer ejecutables y bibliotecas compartidas más adelante.
+pub const RESERVED_IDS: [&str; 5] = ["tools", "libs", "bin", "lib", "share"];
+
+pub fn default_kind() -> String {
+    "app".to_string()
+}
+
+pub fn valid_kind(k: &str) -> Result<()> {
+    if !KINDS.contains(&k) {
+        bail!("tipo de paquete no válido {k:?} (app, tool, library)");
+    }
+    Ok(())
+}
+
+/// Carpeta del tipo dentro de la mirror: `pkg/<canal>/<repo>/<arch>/<carpeta>/`. El tipo que manda es el del
+/// manifiesto firmado; la carpeta es solo almacenamiento y el motor comprueba que coincidan.
+pub fn kind_repo_dir(k: &str) -> &'static str {
+    match k {
+        "tool" => "tools",
+        "library" => "libs",
+        _ => "apps",
+    }
+}
+
+/// Subcarpeta de `/usr/apps` donde se instala el tipo (`None` = directamente en `/usr/apps/<id>`, como las apps).
+pub fn kind_install_subdir(k: &str) -> Option<&'static str> {
+    match k {
+        "tool" => Some("tools"),
+        "library" => Some("libs"),
+        _ => None,
+    }
+}
 pub const MAX_MANIFEST_BYTES: u64 = 8 << 20;
 /// Tamaño total máximo descomprimido de un paquete (4 GiB).
 pub const DEFAULT_MAX_TOTAL: u64 = 4 << 30;
@@ -30,6 +68,9 @@ fn is_zero(n: &u64) -> bool {
 pub struct Manifest {
     pub format: u32,
     pub id: String,
+    /// `app` | `tool` | `library`. Si falta (paquetes anteriores) se toma `app`, la plantilla más restrictiva.
+    #[serde(default = "default_kind")]
+    pub package_kind: String,
     pub version: String,
     pub arch: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -46,6 +87,9 @@ pub fn valid_id(id: &str) -> Result<()> {
         && !id.contains("..");
     if !ok {
         bail!("id de paquete no válido {id:?} (solo a-z 0-9 . _ + -, empieza por letra o número, máx. 64)");
+    }
+    if RESERVED_IDS.contains(&id) {
+        bail!("el nombre {id:?} está reservado por el sistema");
     }
     Ok(())
 }
@@ -121,6 +165,21 @@ pub fn valid_path(p: &str) -> Result<()> {
 }
 
 impl Manifest {
+    /// Reglas por tipo sobre `meta`: cada clase pertenece a su tipo y una biblioteca no declara permisos.
+    fn validate_meta_for_kind(&self) -> Result<()> {
+        let has = |k: &str| self.meta.contains_key(k);
+        if has("app_class") && self.package_kind != "app" {
+            bail!("app_class solo es válido en paquetes de tipo app (este es {:?})", self.package_kind);
+        }
+        if has("tool_class") && self.package_kind != "tool" {
+            bail!("tool_class solo es válido en paquetes de tipo tool (este es {:?})", self.package_kind);
+        }
+        if self.package_kind == "library" && (has("permissions") || has("declared_permissions")) {
+            bail!("una biblioteca no declara permisos: hereda los del programa que la carga");
+        }
+        Ok(())
+    }
+
     pub fn validate(&self, max_total: u64) -> Result<()> {
         if self.format != FORMAT_VERSION {
             bail!("formato de manifiesto {} no soportado", self.format);
@@ -128,6 +187,8 @@ impl Manifest {
         valid_id(&self.id)?;
         valid_version(&self.version)?;
         valid_arch(&self.arch)?;
+        valid_kind(&self.package_kind)?;
+        self.validate_meta_for_kind()?;
         let mut kinds: BTreeMap<&str, &str> = BTreeMap::new();
         let mut folded: BTreeMap<String, &str> = BTreeMap::new();
         let mut total: u64 = 0;
@@ -199,6 +260,7 @@ mod path_tests {
         let mk = |paths: &[&str]| Manifest {
             format: FORMAT_VERSION,
             id: "x".into(),
+            package_kind: "app".into(),
             version: "1".into(),
             arch: "any".into(),
             files: paths.iter().map(|p| FileEntry { path: (*p).into(), kind: "dir".into(), size: 0, sha256: String::new(), mode: 0o755 }).collect(),
@@ -206,5 +268,62 @@ mod path_tests {
         };
         assert!(mk(&["Foo", "foo"]).validate(1 << 20).is_err());
         assert!(mk(&["foo", "bar"]).validate(1 << 20).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    fn mk(kind: &str, meta: &[(&str, &str)]) -> Manifest {
+        Manifest {
+            format: FORMAT_VERSION,
+            id: "x".into(),
+            package_kind: kind.into(),
+            version: "1".into(),
+            arch: "any".into(),
+            meta: meta.iter().map(|(k, v)| ((*k).to_string(), serde_json::Value::String((*v).to_string()))).collect(),
+            files: vec![],
+        }
+    }
+
+    #[test]
+    fn tipos_validos_y_clases_en_su_sitio() {
+        for k in KINDS {
+            assert!(mk(k, &[]).validate(1 << 20).is_ok(), "{k}");
+        }
+        assert!(mk("daemon", &[]).validate(1 << 20).is_err());
+        assert!(mk("app", &[("app_class", "camera")]).validate(1 << 20).is_ok());
+        assert!(mk("tool", &[("tool_class", "system-info")]).validate(1 << 20).is_ok());
+        assert!(mk("tool", &[("app_class", "camera")]).validate(1 << 20).is_err());
+        assert!(mk("app", &[("tool_class", "system-info")]).validate(1 << 20).is_err());
+        assert!(mk("library", &[("app_class", "camera")]).validate(1 << 20).is_err());
+    }
+
+    #[test]
+    fn una_biblioteca_no_declara_permisos() {
+        assert!(mk("library", &[("permissions", "x")]).validate(1 << 20).is_err());
+        assert!(mk("library", &[("declared_permissions", "x")]).validate(1 << 20).is_err());
+        assert!(mk("tool", &[("declared_permissions", "system.info.read")]).validate(1 << 20).is_ok());
+    }
+
+    #[test]
+    fn nombres_reservados_y_carpetas() {
+        for id in RESERVED_IDS {
+            assert!(valid_id(id).is_err(), "{id}");
+        }
+        assert!(valid_id("fastfetch").is_ok());
+        assert_eq!(kind_repo_dir("app"), "apps");
+        assert_eq!(kind_repo_dir("tool"), "tools");
+        assert_eq!(kind_repo_dir("library"), "libs");
+        assert_eq!(kind_install_subdir("app"), None);
+        assert_eq!(kind_install_subdir("tool"), Some("tools"));
+        assert_eq!(kind_install_subdir("library"), Some("libs"));
+    }
+
+    #[test]
+    fn sin_package_kind_se_toma_app() {
+        let m: Manifest = serde_json::from_str(r#"{"format":1,"id":"x","version":"1","arch":"any","files":[]}"#).unwrap();
+        assert_eq!(m.package_kind, "app");
     }
 }

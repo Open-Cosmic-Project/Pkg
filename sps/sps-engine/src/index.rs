@@ -11,6 +11,8 @@ use std::{fs, io::Read, path::Path};
 #[derive(Debug, Clone, Deserialize)]
 pub struct Entry {
     pub name: String,
+    /// `app` | `tool` | `library`. Obligatorio (índice formato 2): el cliente compara este valor con el del manifiesto firmado.
+    pub package_kind: String,
     pub version: String,
     pub file: String,
     pub size: u64,
@@ -80,16 +82,24 @@ fn sha256_file(p: &Path) -> Result<String> {
 pub fn parse_verified(index_bytes: &[u8], sig_bytes: &[u8], repo_keys: &Keyring, now: u64) -> Result<Index> {
     repo_keys.verify_bytes_as(index_bytes, sig_bytes, None, now).map_err(|e| crate::error::Error(format!("índice: {e}")))?;
     let idx: Index = serde_json::from_slice(index_bytes)?;
-    if idx.format != 1 {
-        bail!("formato de índice {} no soportado", idx.format);
+    if idx.format != 2 {
+        bail!("formato de índice {} no soportado (se espera 2: con package_kind)", idx.format);
     }
     let exp = parse_utc(&idx.expires_at)?;
     if exp <= now {
         bail!("el índice caducó el {}", idx.expires_at);
     }
+    let mut kind_of: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
     for e in &idx.packages {
         if !safe_name(&e.file) {
             bail!("nombre de archivo no permitido en el índice: '{}'", e.file);
+        }
+        crate::manifest::valid_kind(&e.package_kind).map_err(|er| crate::error::Error(format!("índice: {} {}: {er}", e.name, e.version)))?;
+        // Un nombre, un solo tipo: una app y una herramienta no pueden llamarse igual (evita confusiones y typosquatting entre tipos).
+        if let Some(prev) = kind_of.insert(&e.name, &e.package_kind) {
+            if prev != e.package_kind {
+                bail!("índice: '{}' aparece como {prev} y como {}", e.name, e.package_kind);
+            }
         }
     }
     Ok(idx)
@@ -116,7 +126,7 @@ pub fn verify_package(idx: &Index, e: &Entry, file: &Path, sig: &Path, dev_keys:
 pub fn verify_dir(dir: &Path, repo_keys: &Keyring, dev_keys: &Keyring, now: u64) -> Result<Index> {
     let idx = parse_verified(&fs::read(dir.join("index.json"))?, &read_sig(&dir.join("index.json.sig"))?, repo_keys, now)?;
     for e in &idx.packages {
-        let f = dir.join(&e.file);
+        let f = dir.join(crate::manifest::kind_repo_dir(&e.package_kind)).join(&e.file);
         let mut sig = f.clone().into_os_string();
         sig.push(".sig");
         verify_package(&idx, e, &f, Path::new(&sig), dev_keys, now)?;

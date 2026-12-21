@@ -14,6 +14,13 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn apps_dir(&self) -> PathBuf { self.root.join("usr/apps") }
+    /// Carpeta que contiene `<id>` según el tipo: apps en `usr/apps`, tools en `usr/apps/tools`, bibliotecas en `usr/apps/libs`.
+    pub fn kind_dir(&self, kind: &str) -> PathBuf {
+        match manifest::kind_install_subdir(kind) {
+            Some(s) => self.apps_dir().join(s),
+            None => self.apps_dir(),
+        }
+    }
     pub fn db_path(&self) -> PathBuf { self.root.join("var/lib/sps/local.json") }
     pub fn default_keys(&self) -> PathBuf { self.root.join("etc/sps.d/keys") }
 }
@@ -81,13 +88,17 @@ fn install_one(c: &Ctx, file: &Path, ring: &sign::Keyring, allow_unsigned: bool)
     }
     let mut db = Db::open(&c.db_path())?;
     match db.get(&m.id) {
+        Some(old) if old.package_kind != m.package_kind => {
+            bail!("{} cambió de tipo ({} -> {}): elimínelo antes de instalar la nueva versión", m.id, old.package_kind, m.package_kind)
+        }
         Some(old) => c.rep.section(format!("Actualizando {} {} -> {}", m.id, old.version, m.version)),
-        None => c.rep.section(format!("Instalando {} {}", m.id, m.version)),
+        None => c.rep.section(format!("Instalando {} {} ({})", m.id, m.version, m.package_kind)),
     }
-    pkg::extract(tmp.path(), &c.apps_dir())?;
+    let dest = c.kind_dir(&m.package_kind);
+    pkg::extract(tmp.path(), &dest)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    db.put(Record { id: m.id.clone(), version: m.version.clone(), arch: m.arch.clone(), archive_sha256: sum, signer, installed_unix: now })?;
-    c.rep.step(format!("{} {} instalado en {}", m.id, m.version, c.apps_dir().join(&m.id).display()));
+    db.put(Record { id: m.id.clone(), package_kind: m.package_kind.clone(), version: m.version.clone(), arch: m.arch.clone(), archive_sha256: sum, signer, installed_unix: now })?;
+    c.rep.step(format!("{} {} instalado en {}", m.id, m.version, dest.join(&m.id).display()));
     Ok(())
 }
 
@@ -101,7 +112,8 @@ pub fn remove(c: &Ctx, ids: &[String]) -> Result<()> {
         }
     }
     for id in ids {
-        let p = c.apps_dir().join(id);
+        let kind = db.get(id).map(|r| r.package_kind.clone()).unwrap_or_else(manifest::default_kind);
+        let p = c.kind_dir(&kind).join(id);
         match fs::remove_dir_all(&p) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -125,7 +137,7 @@ pub fn query(c: &Ctx, ids: &[String], list: bool) -> Result<()> {
         manifest::valid_id(id)?;
         let Some(r) = db.get(id) else { bail!("el paquete {id:?} no está instalado") };
         if list {
-            let root = c.apps_dir().join(id);
+            let root = c.kind_dir(&r.package_kind).join(id);
             let mut files = Vec::new();
             collect(&root, &root, &mut files)?;
             c.rep.package(r, Some(&files));

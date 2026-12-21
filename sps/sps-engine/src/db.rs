@@ -6,6 +6,9 @@ use std::{collections::BTreeMap, fs, io::Write, os::fd::AsRawFd, path::{Path, Pa
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
     pub id: String,
+    /// `app` | `tool` | `library`: decide dónde se instaló (`/usr/apps/<id>`, `/usr/apps/tools/<id>` o `/usr/apps/libs/<id>`).
+    #[serde(default = "crate::manifest::default_kind")]
+    pub package_kind: String,
     pub version: String,
     pub arch: String,
     pub archive_sha256: String,

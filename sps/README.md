@@ -21,3 +21,22 @@ Cargo, quítalo y añade `pkg/sps-engine` a `members`.
 
 La red solo existe en la CLI (Go); el motor (Rust) relee el índice, lo vuelve a verificar y decide. Si una mirror sirve un
 archivo alterado, se prueba la siguiente. Pruebas: `tests/e2e-install.sh <sps> <sps-engine>`.
+
+## Tipos de paquete (package_kind) y diseño de la mirror
+
+Tres tipos, que el repositorio asigna y el manifiesto firmado confirma:
+
+| `package_kind` | qué es | se instala en | carpeta en la mirror | clase |
+|---|---|---|---|---|
+| `app` (por defecto) | aplicación con sandbox de app | `/usr/apps/<id>` | `apps/` | `app_class` |
+| `tool` | utilidad de terminal | `/usr/apps/tools/<id>` | `tools/` | `tool_class` |
+| `library` | código que carga otro programa; **no declara permisos** | `/usr/apps/libs/<id>` | `libs/` | — |
+
+Mirror: `pkg/<canal>/<repo>/<arch>/{index.json,index.json.sig,apps/,tools/,libs/}`. Un solo índice firmado por `<arch>`
+(formato 2, cada entrada lleva `package_kind`). El tipo manda en el manifiesto firmado: si el índice, el manifiesto o la
+carpeta no coinciden, el motor rechaza el paquete. Un nombre solo puede tener un tipo. `tools`, `libs`, `bin`, `lib` y
+`share` son nombres reservados. Un paquete no puede cambiar de tipo en una actualización (hay que eliminarlo antes).
+
+Pendiente (decisiones de diseño, no de este parche): exponer los ejecutables de `tools/` en el `PATH` sin enlaces
+simbólicos, registro de archivos propios para detectar conflictos, `dependencies` entre paquetes y el esquema
+Manifest.json de la spec (encabezado/cuerpo/cola); aquí `package_kind` y las clases viajan en `manifest.in.json`.
