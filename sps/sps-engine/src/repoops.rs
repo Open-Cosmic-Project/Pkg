@@ -161,6 +161,7 @@ pub fn install_repo(c: &Ctx, repo: &str, dir: &Path, targets: &[String], repo_ri
         }
         let dest = c.kind_dir(&m.package_kind);
         pkg::extract(tf.path(), &dest)?;
+        c.save_manifest(&m)?;
         let sum = pkg::hash_file(tf.path())?;
         let now_u = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         db.put(Record { id: m.id.clone(), package_kind: m.package_kind.clone(), version: m.version.clone(), arch: m.arch.clone(), archive_sha256: sum,

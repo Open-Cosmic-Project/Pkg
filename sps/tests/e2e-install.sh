@@ -80,8 +80,9 @@ rm -rf "$A/apps" "$B"; mkpkg sps-test 1.0.0 "$A/apps" "$W/dev"; mkpkg tool-test 
 mkindex "$A" "$(date -u -d '-20 min' +%FT%TZ)"; cp -r "$A" "$B"; ml http://127.0.0.1:18091; S -Sy >/dev/null
 S -S tool-test >/dev/null && [ -x "$ROOT/usr/apps/tools/tool-test/bin/st" ] && [ ! -e "$ROOT/usr/apps/tool-test" ] && ok "tool instalada en usr/apps/tools/tool-test" || fail "instalación de tool"
 S -Q tool-test | grep -q "tool-test 1.0.0" && ok "-Q ve la tool" || fail "-Q tool"
+[ -f "$ROOT/var/lib/sps/manifests/tool-test.json" ] && [ "$(jq -r .package_kind "$ROOT/var/lib/sps/manifests/tool-test.json")" = tool ] && [ ! -e "$ROOT/usr/apps/tools/tool-test/.SPS" ] && ok "el manifiesto verificado quedó en var/lib/sps/manifests, fuera de la app" || fail "manifiesto guardado"
 S -S tool-test >/dev/null && [ -x "$ROOT/usr/apps/tools/tool-test/bin/st" ] && ok "-S repetido reinstala sin cambiar de tipo" || fail "reinstalar tool"
-S -R tool-test >/dev/null && [ ! -e "$ROOT/usr/apps/tools/tool-test" ] && ok "eliminada de usr/apps/tools" || fail "eliminar tool"
+S -R tool-test >/dev/null && [ ! -e "$ROOT/usr/apps/tools/tool-test" ] && [ ! -e "$ROOT/var/lib/sps/manifests/tool-test.json" ] && ok "eliminada de usr/apps/tools (y su manifiesto)" || fail "eliminar tool"
 echo "== 11. la mirror pone la tool en la carpeta equivocada (apps/)"
 mkpkg tool-test 2.0.0 "$A/apps" "$W/dev" tool; mkindex "$A" "$(date -u -d '-10 min' +%FT%TZ)"; rm -rf "$B"; cp -r "$A" "$B"; S -Sy >/dev/null
 if S -S tool-test=2.0.0 >/dev/null 2>&1; then fail "instaló una tool desde la carpeta de apps"; elif [ -e "$ROOT/usr/apps/tools/tool-test" ]; then fail "dejó archivos"; else ok "carpeta equivocada rechazada (no está en tools/)"; fi

@@ -6,22 +6,29 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 )
 
 type UI struct {
 	out, err io.Writer
 	color    bool
+	tty      bool             // stdout es una terminal: las descargas se redibujan
+	frame    bool             // alterna C/c de la barra mientras se descarga
+	now      func() time.Time // reloj (las pruebas inyectan uno propio)
+	cols     func() int       // ancho de la terminal
 }
 
 // New activa el color solo si stdout es una terminal y NO_COLOR no está definido.
 func New() *UI {
 	fi, e := os.Stdout.Stat()
 	tty := e == nil && fi.Mode()&os.ModeCharDevice != 0
-	return &UI{out: os.Stdout, err: os.Stderr, color: tty && os.Getenv("NO_COLOR") == ""}
+	return &UI{out: os.Stdout, err: os.Stderr, color: tty && os.Getenv("NO_COLOR") == "", tty: tty, now: time.Now, cols: termCols}
 }
 
 // NewPlain para pruebas: sin color.
-func NewPlain(out, err io.Writer) *UI { return &UI{out: out, err: err} }
+func NewPlain(out, err io.Writer) *UI {
+	return &UI{out: out, err: err, now: time.Now, cols: func() int { return 80 }}
+}
 
 func (u *UI) c(code, s string) string {
 	if !u.color {

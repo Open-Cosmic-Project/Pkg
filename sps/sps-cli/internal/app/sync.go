@@ -17,6 +17,7 @@ import (
 
 	"github.com/Open-Cosmic-Project/Pkg/sps/internal/cli"
 	"github.com/Open-Cosmic-Project/Pkg/sps/internal/engine"
+	"github.com/Open-Cosmic-Project/Pkg/sps/internal/ui"
 )
 
 // Límites de descarga: una mirror no es de confianza y no puede llenarnos el disco ni la RAM.
@@ -133,6 +134,11 @@ func (e Env) httpClient() *http.Client {
 
 // fetch descarga una URL con tope de tamaño. Cualquier cosa distinta de HTTP 200 es error.
 func fetch(ctx context.Context, hc *http.Client, u string, max int64) ([]byte, error) {
+	return fetchP(ctx, hc, u, max, nil)
+}
+
+// fetchP es fetch con avance: prog(descargado, total) se llama al ir llegando los datos (total = -1 si no se conoce).
+func fetchP(ctx context.Context, hc *http.Client, u string, max int64, prog func(done, total int64)) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -146,12 +152,24 @@ func fetch(ctx context.Context, hc *http.Client, u string, max int64) ([]byte, e
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, max+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(b)) > max {
-		return nil, fmt.Errorf("respuesta demasiado grande (más de %d bytes)", max)
+	var b []byte
+	buf := make([]byte, 32<<10)
+	lr := io.LimitReader(resp.Body, max+1)
+	for {
+		n, rerr := lr.Read(buf)
+		b = append(b, buf[:n]...)
+		if int64(len(b)) > max {
+			return nil, fmt.Errorf("respuesta demasiado grande (más de %d bytes)", max)
+		}
+		if prog != nil && n > 0 {
+			prog(int64(len(b)), resp.ContentLength)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
 	}
 	return b, nil
 }
@@ -172,9 +190,13 @@ func (e Env) SyncAll(ctx context.Context, c *cli.Command, root string) error {
 		return err
 	}
 	var failed []string
+	nameW := 0
+	for _, r := range cfg.Repos {
+		nameW = max(nameW, len([]rune(r)))
+	}
+	e.UI.Section("Sincronizando las bases de datos de los paquetes...")
 	for _, repo := range cfg.Repos {
-		e.UI.Section("Sincronizando %s (canal %s, %s)", repo, cfg.Channel, cfg.Arch)
-		if err := e.syncRepo(ctx, c, root, cache, cfg, repo); err != nil {
+		if err := e.syncRepo(ctx, c, root, cache, cfg, repo, nameW); err != nil {
 			e.UI.Error("%s: %v", repo, err)
 			failed = append(failed, repo)
 		}
@@ -185,7 +207,7 @@ func (e Env) SyncAll(ctx context.Context, c *cli.Command, root string) error {
 	return nil
 }
 
-func (e Env) syncRepo(ctx context.Context, c *cli.Command, root, cache string, cfg Config, repo string) error {
+func (e Env) syncRepo(ctx context.Context, c *cli.Command, root, cache string, cfg Config, repo string, nameW int) error {
 	hc := e.httpClient()
 	for _, s := range cfg.Servers {
 		base := fmt.Sprintf("%s/pkg/%s/%s/%s", s, cfg.Channel, repo, cfg.Arch)
@@ -199,9 +221,21 @@ func (e Env) syncRepo(ctx context.Context, c *cli.Command, root, cache string, c
 				name string
 				max  int64
 			}{{"index.json", maxIndexBytes}, {"index.json.sig", maxSigBytes}} {
-				b, err := fetch(ctx, hc, base+"/"+f.name, f.max)
+				var dl *ui.Download
+				var prog func(done, total int64)
+				if f.name == "index.json" { // pacman solo muestra la base de datos, no su firma
+					dl = e.UI.NewDownload(repo, nameW)
+					prog = dl.Update
+				}
+				b, err := fetchP(ctx, hc, base+"/"+f.name, f.max, prog)
 				if err != nil {
+					if dl != nil {
+						dl.Abort()
+					}
 					return fmt.Errorf("%s: %w", f.name, err)
+				}
+				if dl != nil {
+					dl.Finish(int64(len(b)))
 				}
 				if err := os.WriteFile(filepath.Join(tmp, f.name), b, 0o600); err != nil {
 					return err
@@ -211,7 +245,11 @@ func (e Env) syncRepo(ctx context.Context, c *cli.Command, root, cache string, c
 			if c.RepoKeys != "" {
 				args = append(args, "--repo-keys", c.RepoKeys)
 			}
-			return engine.Run(ctx, e.Engine, args, e.Stderr, func(ev engine.Event) { e.render(c, ev) })
+			return engine.Run(ctx, e.Engine, args, e.Stderr, func(ev engine.Event) {
+				if ev.T == "warn" { // lo demás (índice verificado, vigencia...) no se repite: pacman tampoco lo hace
+					e.UI.Warn("%s", ev.Msg)
+				}
+			})
 		}()
 		if err == nil {
 			return nil

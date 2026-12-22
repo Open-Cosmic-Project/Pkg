@@ -37,7 +37,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" go -C "$HERE/sps-cli" build -trimpath 
 echo "==> 2/5 armando el paquete (sps y sps-engine en el mismo directorio)"
 mk_src() { # destino versión
   mkdir -p "$1/bin"; install -m 0755 "$W/sps" "$1/bin/sps"; install -m 0755 "$ENG" "$1/bin/sps-engine"
-  printf '{"id":"sps","version":"%s","arch":"%s","description":"Secure-Package-System: CLI (sps) y motor (sps-engine), siempre juntos"}\n' "$2" "$ARCH" > "$1/manifest.in.json"
+  printf '{"id":"sps","package_kind":"tool","version":"%s","arch":"%s","description":"Secure-Package-System: CLI (sps) y motor (sps-engine), siempre juntos"}\n' "$2" "$ARCH" > "$1/manifest.in.json"
 }
 mk_src "$W/src" "$VERSION"
 
@@ -55,7 +55,7 @@ fi
 echo "==> 4/5 prueba: instalar en una raíz temporal y ejecutar el sps INSTALADO sin SPS_ENGINE"
 R="$W/root"; mkdir -p "$R/etc/sps.d/keys"; cp "$PUBLIC" "$R/etc/sps.d/keys/dev.asc"
 SPS_ENGINE="$ENG" "$W/sps" -U "$PKG" --root "$R" >/dev/null
-INST="$R/usr/apps/sps/bin"
+INST="$R/usr/apps/tools/sps/bin"
 [ -x "$INST/sps" ] && [ -x "$INST/sps-engine" ] || { echo "faltan binarios instalados en $INST" >&2; exit 1; }
 [ "$(env -u SPS_ENGINE "$INST/sps" -Qq --root "$R")" = "sps" ] || { echo "el sps instalado no encontró su motor o no lista 'sps'" >&2; exit 1; }
 [ "$(env -u SPS_ENGINE "$INST/sps" --version)" = "sps $VERSION" ] || { echo "la versión del sps instalado no es $VERSION" >&2; exit 1; }

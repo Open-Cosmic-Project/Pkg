@@ -23,6 +23,30 @@ impl Ctx {
     }
     pub fn db_path(&self) -> PathBuf { self.root.join("var/lib/sps/local.json") }
     pub fn default_keys(&self) -> PathBuf { self.root.join("etc/sps.d/keys") }
+    /// Copia del manifiesto ya verificado de cada paquete instalado (`<id>.json`). Vive FUERA de la carpeta de la app,
+    /// que la app podría tocar, y es lo que `clauncher` lee para saber qué clase y qué permisos declaró.
+    pub fn manifests_dir(&self) -> PathBuf { self.root.join("var/lib/sps/manifests") }
+
+    /// Guarda el manifiesto de forma atómica (archivo temporal + rename), legible por todos y escribible solo por root.
+    pub fn save_manifest(&self, m: &manifest::Manifest) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = self.manifests_dir();
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        let mut tmp = tempfile::Builder::new().prefix(".manifest-").tempfile_in(&dir)?;
+        tmp.write_all(&serde_json::to_vec_pretty(m).map_err(|e| crate::error::Error(format!("no se pudo serializar el manifiesto: {e}")))?)?;
+        tmp.as_file().sync_all()?;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o644))?;
+        tmp.persist(dir.join(format!("{}.json", m.id))).map_err(|e| crate::error::Error(format!("no se pudo guardar el manifiesto de {}: {e}", m.id)))?;
+        Ok(())
+    }
+    fn drop_manifest(&self, id: &str) -> Result<()> {
+        match fs::remove_file(self.manifests_dir().join(format!("{id}.json"))) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 fn host_arch() -> &'static str {
@@ -96,6 +120,7 @@ fn install_one(c: &Ctx, file: &Path, ring: &sign::Keyring, allow_unsigned: bool)
     }
     let dest = c.kind_dir(&m.package_kind);
     pkg::extract(tmp.path(), &dest)?;
+    c.save_manifest(&m)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     db.put(Record { id: m.id.clone(), package_kind: m.package_kind.clone(), version: m.version.clone(), arch: m.arch.clone(), archive_sha256: sum, signer, installed_unix: now })?;
     c.rep.step(format!("{} {} instalado en {}", m.id, m.version, dest.join(&m.id).display()));
@@ -119,6 +144,7 @@ pub fn remove(c: &Ctx, ids: &[String]) -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        c.drop_manifest(id)?;
         db.delete(id)?;
         c.rep.step(format!("{id} eliminado (datos de usuario conservados)"));
     }

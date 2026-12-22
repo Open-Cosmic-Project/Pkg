@@ -368,3 +368,32 @@ fn cambiar_de_tipo_en_una_actualizacion_se_rechaza() {
     assert!(root.path().join("usr/apps/algo/bin/x").is_file(), "la versión anterior se conserva");
     assert!(!root.path().join("usr/apps/tools/algo").exists());
 }
+
+#[test]
+fn el_manifiesto_verificado_queda_fuera_de_la_carpeta_de_la_app() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new().unwrap();
+    let extra = r#","package_kind":"tool","tool_class":"system-info","declared_permissions":["system.info.read"]"#;
+    build_and_install(root.path(), mk_kind_src("fastfetch", "2.0", extra).path()).unwrap();
+    let mp = root.path().join("var/lib/sps/manifests/fastfetch.json");
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(&mp).unwrap()).unwrap();
+    assert_eq!(v["id"], "fastfetch");
+    assert_eq!(v["version"], "2.0");
+    assert_eq!(v["package_kind"], "tool");
+    assert_eq!(v["meta"]["tool_class"], "system-info");
+    assert_eq!(v["meta"]["declared_permissions"][0], "system.info.read");
+    assert_eq!(fs::metadata(&mp).unwrap().permissions().mode() & 0o777, 0o644);
+    assert_eq!(fs::metadata(mp.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o755);
+    // la app no ve ni puede cambiar su propio manifiesto: no está en su carpeta
+    assert!(!root.path().join("usr/apps/tools/fastfetch/.SPS").exists());
+    // una versión nueva lo reemplaza
+    build_and_install(root.path(), mk_kind_src("fastfetch", "2.1", extra).path()).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(&mp).unwrap()).unwrap();
+    assert_eq!(v["version"], "2.1");
+    // no quedan temporales
+    let left: Vec<_> = fs::read_dir(mp.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    // al eliminar, se va
+    ops::remove(&ctx(root.path()), &["fastfetch".to_string()]).unwrap();
+    assert!(!mp.exists());
+}

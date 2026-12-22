@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -88,37 +89,98 @@ func (e Env) Run(c *cli.Command, root string) error {
 	if err != nil {
 		return err
 	}
-	if c.Op == 'R' && e.Confirm != nil && !e.Confirm(fmt.Sprintf("¿Eliminar %s? (los datos de usuario se conservan)", strings.Join(c.Targets, ", "))) {
-		return errors.New("cancelado")
+	switch c.Op {
+	case 'R':
+		e.UI.List(fmt.Sprintf("Paquetes (%d)", len(c.Targets)), c.Targets)
+		e.UI.Raw("")
+		if e.Confirm != nil && !e.Confirm("¿Continuar con la eliminación?") {
+			return errors.New("cancelado")
+		}
+		e.UI.Section("Procesando los cambios de los paquetes...")
+	case 'U':
+		e.UI.Section("Procesando los cambios de los paquetes...")
 	}
-	return engine.Run(context.Background(), e.Engine, args, e.Stderr, func(ev engine.Event) { e.render(c, ev) })
+	n := 0
+	if c.Op == 'U' || c.Op == 'R' {
+		n = len(c.Targets)
+	}
+	err = engine.Run(context.Background(), e.Engine, args, e.Stderr, e.renderer(c, n))
+	if err == nil && c.Op == 'R' {
+		e.UI.Info("los datos de usuario se conservan")
+	}
+	return err
 }
 
-func (e Env) render(c *cli.Command, ev engine.Event) {
-	switch ev.T {
-	case "section":
-		e.UI.Section("%s", ev.Msg)
-	case "step":
-		e.UI.Step("%s", ev.Msg)
-	case "info":
-		e.UI.Info("%s", ev.Msg)
-	case "warn":
-		e.UI.Warn("%s", ev.Msg)
-	case "pkg":
-		switch {
-		case len(ev.Files) > 0 || (c.List && ev.Files != nil):
-			for _, f := range ev.Files {
-				e.UI.Raw("%s %s", ev.ID, f)
-			}
-		case c.Quiet:
-			e.UI.Raw("%s", ev.ID)
-		case c.Info:
-			when := time.Unix(int64(ev.InstalledUnix), 0).UTC().Format(time.RFC3339)
-			e.UI.Info("Nombre         : %s\n Versión        : %s\n Arquitectura   : %s\n Instalado      : %s\n Firmado por    : %s\n SHA-256 .sps   : %s",
-				ev.ID, ev.Version, ev.Arch, when, ev.Signer, ev.ArchiveSHA256)
-		default:
-			e.UI.Raw("%s %s", ev.ID, ev.Version)
+var (
+	reInstalled = regexp.MustCompile(`^(\S+) (\S+) instalado en `)
+	reRemoved   = regexp.MustCompile(`^(\S+) eliminado `)
+)
+
+// renderer devuelve quien presenta los eventos del motor. -B (construir) conserva el estilo de makepkg
+// (":: " y "==> "); -S, -U y -R usan el de pacman: "(i/n) instalando foo [-----] 100%". total = paquetes de la transacción.
+func (e Env) renderer(c *cli.Command, total int) func(engine.Event) {
+	done := 0
+	verb := "instalando"
+	tx := func(text string) {
+		n := total
+		if n < done+1 {
+			n = done + 1
 		}
+		e.UI.Tx(done+1, n, text)
+	}
+	return func(ev engine.Event) {
+		build := c.Op == 'B'
+		switch ev.T {
+		case "section":
+			switch {
+			case build:
+				e.UI.Section("%s", ev.Msg)
+			case strings.HasPrefix(ev.Msg, "Instalando "):
+				verb = "instalando"
+			case strings.HasPrefix(ev.Msg, "Actualizando "):
+				verb = "actualizando"
+			default:
+				e.UI.Section("%s", ev.Msg)
+			}
+		case "step":
+			switch {
+			case build:
+				e.UI.Step("%s", ev.Msg)
+			case strings.HasPrefix(ev.Msg, "Firma válida") || strings.Contains(ev.Msg, "firma del desarrollador") && strings.HasSuffix(ev.Msg, "verificados"):
+				tx("comprobando la firma del paquete")
+			case reInstalled.MatchString(ev.Msg):
+				tx(verb + " " + reInstalled.FindStringSubmatch(ev.Msg)[1])
+				done++
+			case reRemoved.MatchString(ev.Msg):
+				tx("eliminando " + reRemoved.FindStringSubmatch(ev.Msg)[1])
+				done++
+			default:
+				e.UI.Info("%s", ev.Msg)
+			}
+		case "info":
+			e.UI.Info("%s", ev.Msg)
+		case "warn":
+			e.UI.Warn("%s", ev.Msg)
+		case "pkg":
+			e.renderPkg(c, ev)
+		}
+	}
+}
+
+func (e Env) renderPkg(c *cli.Command, ev engine.Event) {
+	switch {
+	case len(ev.Files) > 0 || (c.List && ev.Files != nil):
+		for _, f := range ev.Files {
+			e.UI.Raw("%s %s", ev.ID, f)
+		}
+	case c.Quiet:
+		e.UI.Raw("%s", ev.ID)
+	case c.Info:
+		when := time.Unix(int64(ev.InstalledUnix), 0).UTC().Format(time.RFC3339)
+		e.UI.Info("Nombre         : %s\n Versión        : %s\n Tipo           : %s\n Arquitectura   : %s\n Instalado      : %s\n Firmado por    : %s\n SHA-256 .sps   : %s",
+			ev.ID, ev.Version, ev.PackageKind, ev.Arch, when, ev.Signer, ev.ArchiveSHA256)
+	default:
+		e.UI.Raw("%s %s", ev.ID, ev.Version)
 	}
 }
 
