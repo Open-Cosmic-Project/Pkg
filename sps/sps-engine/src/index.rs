@@ -169,6 +169,7 @@ pub fn sync_index(src: &Path, repo_keys: &Keyring, dest: &Path, now: u64) -> Res
         let mut t = tempfile::NamedTempFile::new_in(dest)?;
         std::io::Write::write_all(&mut t, bytes)?;
         t.as_file().sync_all()?;
+        fs::set_permissions(t.path(), <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644))?;
         t.persist(dest.join(name)).map_err(|e| e.error)?;
     }
     Ok(idx)
