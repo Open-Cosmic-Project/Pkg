@@ -26,6 +26,10 @@ impl Ctx {
     /// Copia del manifiesto ya verificado de cada paquete instalado (`<id>.json`). Vive FUERA de la carpeta de la app,
     /// que la app podría tocar, y es lo que `clauncher` lee para saber qué clase y qué permisos declaró.
     pub fn manifests_dir(&self) -> PathBuf { self.root.join("var/lib/sps/manifests") }
+    /// `cshim` de la imagen base: el binario que se copia como acceso directo de cada tool.
+    pub fn shim_src(&self) -> PathBuf { self.root.join("usr/libexec/sps/cshim") }
+    /// Carpeta de los accesos directos (`/usr/apps/bin/<id>`); va al FINAL del PATH para no tapar nada del sistema.
+    pub fn shim_dir(&self) -> PathBuf { self.apps_dir().join("bin") }
 
     /// Guarda el manifiesto de forma atómica (archivo temporal + rename), legible por todos y escribible solo por root.
     pub fn save_manifest(&self, m: &manifest::Manifest) -> Result<()> {
@@ -39,6 +43,32 @@ impl Ctx {
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o644))?;
         tmp.persist(dir.join(format!("{}.json", m.id))).map_err(|e| crate::error::Error(format!("no se pudo guardar el manifiesto de {}: {e}", m.id)))?;
         Ok(())
+    }
+    /// Crea `usr/apps/bin/<id>` (copia de `cshim`, root, 0755) de forma atómica. Si la imagen no trae `cshim`
+    /// solo avisa: la tool se instala igual y se sigue pudiendo lanzar con `clauncher run <id>`.
+    fn install_shim(&self, id: &str) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let src = self.shim_src();
+        if !src.is_file() {
+            self.rep.warn(format!("no existe {}: {id} no tendrá acceso directo (use `clauncher run {id} --`)", src.display()));
+            return Ok(());
+        }
+        let dir = self.shim_dir();
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        let mut tmp = tempfile::Builder::new().prefix(".shim-").tempfile_in(&dir)?;
+        std::io::copy(&mut fs::File::open(&src)?, &mut tmp)?;
+        tmp.as_file().sync_all()?;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755))?;
+        tmp.persist(dir.join(id)).map_err(|e| crate::error::Error(format!("no se pudo crear el acceso directo de {id}: {e}")))?;
+        Ok(())
+    }
+    fn drop_shim(&self, id: &str) -> Result<()> {
+        match fs::remove_file(self.shim_dir().join(id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
     fn drop_manifest(&self, id: &str) -> Result<()> {
         match fs::remove_file(self.manifests_dir().join(format!("{id}.json"))) {
@@ -121,6 +151,9 @@ fn install_one(c: &Ctx, file: &Path, ring: &sign::Keyring, allow_unsigned: bool)
     let dest = c.kind_dir(&m.package_kind);
     pkg::extract(tmp.path(), &dest)?;
     c.save_manifest(&m)?;
+    if m.package_kind == "tool" {
+        c.install_shim(&m.id)?;
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     db.put(Record { id: m.id.clone(), package_kind: m.package_kind.clone(), version: m.version.clone(), arch: m.arch.clone(), archive_sha256: sum, signer, installed_unix: now })?;
     c.rep.step(format!("{} {} instalado en {}", m.id, m.version, dest.join(&m.id).display()));
@@ -145,6 +178,7 @@ pub fn remove(c: &Ctx, ids: &[String]) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
         c.drop_manifest(id)?;
+        c.drop_shim(id)?;
         db.delete(id)?;
         c.rep.step(format!("{id} eliminado (datos de usuario conservados)"));
     }

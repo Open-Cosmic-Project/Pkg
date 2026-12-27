@@ -397,3 +397,48 @@ fn el_manifiesto_verificado_queda_fuera_de_la_carpeta_de_la_app() {
     ops::remove(&ctx(root.path()), &["fastfetch".to_string()]).unwrap();
     assert!(!mp.exists());
 }
+
+// ---- acceso directo (cshim) de las tools ----
+
+/// Deja un `cshim` de mentira en la raíz de prueba (lo que traería la imagen base) y devuelve sus bytes.
+fn poner_cshim(root: &Path) -> Vec<u8> {
+    let p = root.join("usr/libexec/sps/cshim");
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let bytes = b"#!/bin/sh\n# cshim de prueba\n".to_vec();
+    fs::write(&p, &bytes).unwrap();
+    set_mode(&p, 0o755);
+    bytes
+}
+
+const TOOL_EXTRA: &str = r#","package_kind":"tool","tool_class":"system-info","declared_permissions":["system.info.read"]"#;
+
+#[test]
+fn tool_recibe_acceso_directo_y_se_borra_al_eliminarla() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new().unwrap();
+    let bytes = poner_cshim(root.path());
+    build_and_install(root.path(), mk_kind_src("fastfetch", "2.0", TOOL_EXTRA).path()).unwrap();
+    let shim = root.path().join("usr/apps/bin/fastfetch");
+    assert_eq!(fs::read(&shim).unwrap(), bytes, "es una copia de cshim");
+    assert_eq!(fs::metadata(&shim).unwrap().permissions().mode() & 0o777, 0o755);
+    assert!(!fs::symlink_metadata(&shim).unwrap().file_type().is_symlink(), "nunca un symlink");
+    ops::remove(&ctx(root.path()), &["fastfetch".to_string()]).unwrap();
+    assert!(!shim.exists(), "al eliminar la tool se borra su acceso directo");
+}
+
+#[test]
+fn apps_y_bibliotecas_no_reciben_acceso_directo() {
+    let root = TempDir::new().unwrap();
+    poner_cshim(root.path());
+    build_and_install(root.path(), mk_kind_src("camara", "1.0", r#","app_class":"camera""#).path()).unwrap();
+    build_and_install(root.path(), mk_kind_src("libfoo", "1.0", r#","package_kind":"library""#).path()).unwrap();
+    assert!(!root.path().join("usr/apps/bin").exists());
+}
+
+#[test]
+fn sin_cshim_en_la_imagen_la_tool_se_instala_igual() {
+    let root = TempDir::new().unwrap();
+    build_and_install(root.path(), mk_kind_src("fastfetch", "2.0", TOOL_EXTRA).path()).unwrap();
+    assert!(root.path().join("usr/apps/tools/fastfetch/bin/x").is_file());
+    assert!(!root.path().join("usr/apps/bin/fastfetch").exists());
+}
