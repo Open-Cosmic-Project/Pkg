@@ -44,6 +44,15 @@ impl Ctx {
         tmp.persist(dir.join(format!("{}.json", m.id))).map_err(|e| crate::error::Error(format!("no se pudo guardar el manifiesto de {}: {e}", m.id)))?;
         Ok(())
     }
+    /// Lo que toda instalación debe hacer DESPUÉS de extraer los archivos: guardar el manifiesto verificado y, si es
+    /// una tool, crear su acceso directo. Lo usan `install_one` (-U) y `repoops::install_repo` (-S): un único sitio.
+    pub fn finish_install(&self, m: &manifest::Manifest) -> Result<()> {
+        self.save_manifest(m)?;
+        if m.package_kind == "tool" {
+            self.install_shim(&m.id)?;
+        }
+        Ok(())
+    }
     /// Crea `usr/apps/bin/<id>` (copia de `cshim`, root, 0755) de forma atómica. Si la imagen no trae `cshim`
     /// solo avisa: la tool se instala igual y se sigue pudiendo lanzar con `clauncher run <id>`.
     fn install_shim(&self, id: &str) -> Result<()> {
@@ -150,10 +159,7 @@ fn install_one(c: &Ctx, file: &Path, ring: &sign::Keyring, allow_unsigned: bool)
     }
     let dest = c.kind_dir(&m.package_kind);
     pkg::extract(tmp.path(), &dest)?;
-    c.save_manifest(&m)?;
-    if m.package_kind == "tool" {
-        c.install_shim(&m.id)?;
-    }
+    c.finish_install(&m)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     db.put(Record { id: m.id.clone(), package_kind: m.package_kind.clone(), version: m.version.clone(), arch: m.arch.clone(), archive_sha256: sum, signer, installed_unix: now })?;
     c.rep.step(format!("{} {} instalado en {}", m.id, m.version, dest.join(&m.id).display()));
