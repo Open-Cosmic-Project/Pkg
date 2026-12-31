@@ -23,8 +23,21 @@ import (
 // Límites de descarga: una mirror no es de confianza y no puede llenarnos el disco ni la RAM.
 const (
 	maxIndexBytes = 8 << 20  // index.json
-	maxSigBytes   = 64 << 10 // index.json.sig
+	maxDBBytes    = 16 << 20 // index.db.zst (comprimido; el motor además limita lo descomprimido)
+	maxSigBytes   = 64 << 10 // las firmas
 )
+
+// httpError: la mirror contestó, pero no con 200. Se distingue para tratar un 404 de index.db.zst como "esta mirror
+// aún no publica el índice SQLite" y no como un fallo.
+type httpError struct{ Code int }
+
+func (e *httpError) Error() string { return fmt.Sprintf("HTTP %d", e.Code) }
+
+// engineError: el motor rechazó lo descargado (firma, vigencia, rollback, esquema...). Pasa tal cual el mensaje.
+type engineError struct{ err error }
+
+func (e *engineError) Error() string { return e.err.Error() }
+func (e *engineError) Unwrap() error { return e.err }
 
 var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
@@ -150,7 +163,7 @@ func fetchP(ctx context.Context, hc *http.Client, u string, max int64, prog func
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, &httpError{Code: resp.StatusCode}
 	}
 	var b []byte
 	buf := make([]byte, 32<<10)
@@ -207,54 +220,75 @@ func (e Env) SyncAll(ctx context.Context, c *cli.Command, root string) error {
 	return nil
 }
 
+// syncRepo prueba cada mirror en orden. En cada una pide primero el índice SQLite (index.db.zst) y, si la mirror no lo
+// publica (404) o el motor no lo acepta, pide el index.json firmado de siempre: es el mismo contenido y la misma firma.
 func (e Env) syncRepo(ctx context.Context, c *cli.Command, root, cache string, cfg Config, repo string, nameW int) error {
-	hc := e.httpClient()
 	for _, s := range cfg.Servers {
 		base := fmt.Sprintf("%s/pkg/%s/%s/%s", s, cfg.Channel, repo, cfg.Arch)
-		err := func() error {
-			tmp, err := os.MkdirTemp(cache, "sync-") // 0700, y se borra siempre
-			if err != nil {
-				return err
-			}
-			defer os.RemoveAll(tmp)
-			for _, f := range []struct {
-				name string
-				max  int64
-			}{{"index.json", maxIndexBytes}, {"index.json.sig", maxSigBytes}} {
-				var dl *ui.Download
-				var prog func(done, total int64)
-				if f.name == "index.json" { // pacman solo muestra la base de datos, no su firma
-					dl = e.UI.NewDownload(repo, nameW)
-					prog = dl.Update
-				}
-				b, err := fetchP(ctx, hc, base+"/"+f.name, f.max, prog)
-				if err != nil {
-					if dl != nil {
-						dl.Abort()
-					}
-					return fmt.Errorf("%s: %w", f.name, err)
-				}
-				if dl != nil {
-					dl.Finish(int64(len(b)))
-				}
-				if err := os.WriteFile(filepath.Join(tmp, f.name), b, 0o600); err != nil {
-					return err
-				}
-			}
-			args := []string{"sync", "--root", root, "--repo", repo, "--src", tmp}
-			if c.RepoKeys != "" {
-				args = append(args, "--repo-keys", c.RepoKeys)
-			}
-			return engine.Run(ctx, e.Engine, args, e.Stderr, func(ev engine.Event) {
-				if ev.T == "warn" { // lo demás (índice verificado, vigencia...) no se repite: pacman tampoco lo hace
-					e.UI.Warn("%s", ev.Msg)
-				}
-			})
-		}()
-		if err == nil {
+		err := e.syncForm(ctx, c, root, cache, repo, nameW, base, "index.db.zst", maxDBBytes)
+		var he *httpError
+		var ee *engineError
+		switch {
+		case err == nil:
+			return nil
+		case errors.As(err, &he) && he.Code == http.StatusNotFound:
+			// la mirror no publica SQLite todavía: normal, se usa el JSON
+		case errors.As(err, &ee):
+			e.UI.Warn("mirror %s: índice SQLite rechazado (%v); probando index.json", s, err)
+		default:
+			e.UI.Warn("mirror %s: %v", s, err)
+			continue
+		}
+		if err = e.syncForm(ctx, c, root, cache, repo, nameW, base, "index.json", maxIndexBytes); err == nil {
 			return nil
 		}
 		e.UI.Warn("mirror %s: %v", s, err)
 	}
 	return errors.New("ninguna mirror sirvió un índice válido")
+}
+
+// syncForm descarga `name` y `name.sig` a un directorio temporal privado y deja que el motor decida.
+func (e Env) syncForm(ctx context.Context, c *cli.Command, root, cache string, repo string, nameW int, base, name string, max int64) error {
+	hc := e.httpClient()
+	tmp, err := os.MkdirTemp(cache, "sync-") // 0700, y se borra siempre
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	for _, f := range []struct {
+		name string
+		max  int64
+	}{{name, max}, {name + ".sig", maxSigBytes}} {
+		var dl *ui.Download
+		var prog func(done, total int64)
+		if f.name == name { // pacman solo muestra la base de datos, no su firma
+			dl = e.UI.NewDownload(repo, nameW)
+			prog = dl.Update
+		}
+		b, err := fetchP(ctx, hc, base+"/"+f.name, f.max, prog)
+		if err != nil {
+			if dl != nil {
+				dl.Abort()
+			}
+			return fmt.Errorf("%s: %w", f.name, err)
+		}
+		if dl != nil {
+			dl.Finish(int64(len(b)))
+		}
+		if err := os.WriteFile(filepath.Join(tmp, f.name), b, 0o600); err != nil {
+			return err
+		}
+	}
+	args := []string{"sync", "--root", root, "--repo", repo, "--src", tmp}
+	if c.RepoKeys != "" {
+		args = append(args, "--repo-keys", c.RepoKeys)
+	}
+	if err := engine.Run(ctx, e.Engine, args, e.Stderr, func(ev engine.Event) {
+		if ev.T == "warn" { // lo demás (índice verificado, vigencia...) no se repite: pacman tampoco lo hace
+			e.UI.Warn("%s", ev.Msg)
+		}
+	}); err != nil {
+		return &engineError{err}
+	}
+	return nil
 }

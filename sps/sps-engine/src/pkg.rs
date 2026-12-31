@@ -32,7 +32,18 @@ fn read_input(p: &Path) -> Result<Manifest> {
         Some(serde_json::Value::String(s)) => s,
         Some(_) => bail!("{INPUT_NAME}: package_kind debe ser un texto (app, tool o library)"),
     };
-    Ok(Manifest { format: FORMAT_VERSION, id, package_kind, version, arch, meta: obj.into_iter().collect(), files: vec![] })
+    let dependencies = match obj.remove("dependencies") {
+        None => vec![],
+        Some(serde_json::Value::Array(a)) => a
+            .into_iter()
+            .map(|d| match d {
+                serde_json::Value::String(s) => Ok(s),
+                _ => bail!("{INPUT_NAME}: dependencies debe ser una lista de textos"),
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => bail!("{INPUT_NAME}: dependencies debe ser una lista de textos"),
+    };
+    Ok(Manifest { format: FORMAT_VERSION, id, package_kind, version, arch, meta: obj.into_iter().collect(), dependencies, files: vec![] })
 }
 
 fn walk(base: &Path, rel: &str, out: &mut Vec<FileEntry>) -> Result<()> {

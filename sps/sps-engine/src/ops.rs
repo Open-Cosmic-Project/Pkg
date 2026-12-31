@@ -150,6 +150,7 @@ fn install_one(c: &Ctx, file: &Path, ring: &sign::Keyring, allow_unsigned: bool)
         c.rep.warn(format!("el paquete es para {} y este sistema es {}", m.arch, host_arch()));
     }
     let mut db = Db::open(&c.db_path())?;
+    crate::deps::check_installed(&db, &m.dependencies)?;
     match db.get(&m.id) {
         Some(old) if old.package_kind != m.package_kind => {
             bail!("{} cambió de tipo ({} -> {}): elimínelo antes de instalar la nueva versión", m.id, old.package_kind, m.package_kind)
@@ -173,6 +174,12 @@ pub fn remove(c: &Ctx, ids: &[String]) -> Result<()> {
         manifest::valid_id(id)?;
         if db.get(id).is_none() {
             bail!("el paquete {id:?} no está instalado");
+        }
+    }
+    for id in ids {
+        let users = crate::deps::dependents(c, &db, id, ids);
+        if !users.is_empty() {
+            bail!("{id} lo necesitan: {}; elimínelos primero (o en el mismo comando)", users.join(", "));
         }
     }
     for id in ids {

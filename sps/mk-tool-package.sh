@@ -5,10 +5,11 @@
 # Variables: SPS_KEY_PASS_ENV=<VAR con la frase de la clave>   (la frase NUNCA va como argumento)
 #            SPS_ENGINE_BIN=<ruta a sps-engine>   (por defecto compila el de este repo, en el equipo)
 #            SPS_PERMISSIONS=<lista separada por comas>   permisos que declara la tool (p. ej. hardware-info)
+#            SPS_DEPENDENCIES=<lista separada por comas>   bibliotecas que necesita (p. ej. libopus,libdav1d>=1.4,libx<2)
 # Deja <salida>/<id>-<versión>-<arch>.sps y su .sig.
 set -Eeuo pipefail
 trap 'rc=$?; echo "ERROR: falló (código $rc) en la línea $LINENO: $BASH_COMMAND" >&2' ERR
-[ "$#" -ge 6 ] || { sed -n '2,8p' "$0" >&2; exit 2; }
+[ "$#" -ge 6 ] || { sed -n '2,9p' "$0" >&2; exit 2; }
 ID="$1" TREE="$(realpath "$2")" ARCH="$3" VERSION="$4" OUT="$(mkdir -p "$5" && cd "$5" && pwd)" SECRET="$(realpath "$6")"
 DESC="${7:-$ID}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,6 +28,15 @@ if [ -n "${SPS_PERMISSIONS:-}" ]; then
     PERMS_JSON="${PERMS_JSON:+$PERMS_JSON,}\"$pm\""
   done
 fi
+DEPS_JSON=""
+if [ -n "${SPS_DEPENDENCIES:-}" ]; then
+  dep_re='^[a-z0-9][a-z0-9._+-]*((>=|<)[0-9][A-Za-z0-9._+~-]*)?$'
+  IFS=',' read -ra _deps <<< "$SPS_DEPENDENCIES"
+  for dp in "${_deps[@]}"; do
+    [[ "$dp" =~ $dep_re ]] && [ "${#dp}" -le 160 ] || { echo "dependencia no válida: '$dp' (nombre, nombre>=versión o nombre<versión)" >&2; exit 2; }
+    DEPS_JSON="${DEPS_JSON:+$DEPS_JSON,}\"$dp\""
+  done
+fi
 PASSARG=(); [ -n "${SPS_KEY_PASS_ENV:-}" ] && PASSARG=(--passphrase-env "$SPS_KEY_PASS_ENV")
 
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
@@ -41,8 +51,9 @@ fi
 # Copia del árbol sin archivos de trabajo (.version) y con el manifiesto de entrada plano.
 mkdir -p "$W/src"
 tar -C "$TREE" --exclude=./.version -cf - . | tar -C "$W/src" -xf -
-printf '{"id":"%s","package_kind":"tool","version":"%s","arch":"%s","description":"%s"%s}\n' "$ID" "$VERSION" "$ARCH" "$DESC" \
-  "${PERMS_JSON:+,\"declared_permissions\":[$PERMS_JSON]}" > "$W/src/manifest.in.json"
+printf '{"id":"%s","package_kind":"tool","version":"%s","arch":"%s","description":"%s"%s%s}\n' "$ID" "$VERSION" "$ARCH" "$DESC" \
+  "${PERMS_JSON:+,\"declared_permissions\":[$PERMS_JSON]}" \
+  "${DEPS_JSON:+,\"dependencies\":[$DEPS_JSON]}" > "$W/src/manifest.in.json"
 
 "$ENG" build --src "$W/src" --out "$OUT" --key "$SECRET" ${PASSARG[@]+"${PASSARG[@]}"}
 PKG="$OUT/$ID-$VERSION-$ARCH.sps"

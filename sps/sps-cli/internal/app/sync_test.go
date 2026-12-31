@@ -86,13 +86,17 @@ func TestFetchLimits(t *testing.T) {
 	}
 }
 
-// motor falso: acepta solo si index.json vale GOOD; registra sus argumentos.
+// motor falso: acepta index.json si vale GOOD, o index.db.zst si vale GOODDB; registra sus argumentos.
 func fakeEngine(t *testing.T, dir string) string {
 	p := filepath.Join(dir, "fake-engine")
 	script := `#!/bin/sh
 echo "$@" >> "` + dir + `/engine-args.txt"
 src=""
 while [ $# -gt 0 ]; do [ "$1" = --src ] && src="$2"; shift; done
+if [ -f "$src/index.db.zst" ]; then
+  if [ "$(cat "$src/index.db.zst")" = GOODDB ] && [ -f "$src/index.db.zst.sig" ]; then echo '{"t":"step","msg":"verificado"}'; exit 0; fi
+  echo '{"t":"error","msg":"esquema 99 no soportado"}'; exit 1
+fi
 if [ "$(cat "$src/index.json")" = GOOD ] && [ -f "$src/index.json.sig" ]; then
   echo '{"t":"step","msg":"verificado"}'; exit 0
 fi
@@ -140,8 +144,8 @@ func TestSyncFailoverSkipsBadMirror(t *testing.T) {
 	if err := e.SyncAll(context.Background(), c, root); err != nil {
 		t.Fatal(err)
 	}
-	if h1 != 2 || h2 != 2 {
-		t.Fatalf("peticiones: mala=%d buena=%d (esperaba 2 y 2)", h1, h2)
+	if h1 != 3 || h2 != 3 { // por mirror: index.db.zst (404), index.json, index.json.sig
+		t.Fatalf("peticiones: mala=%d buena=%d (esperaba 3 y 3)", h1, h2)
 	}
 	left, _ := filepath.Glob(root + "/var/cache/sps/sync-*")
 	if len(left) != 0 {
@@ -190,5 +194,77 @@ func TestSoloRefrescar(t *testing.T) {
 		if got := soloRefrescar(c); got != want {
 			t.Errorf("%s: got %v want %v", args, got, want)
 		}
+	}
+}
+
+// mirror con SQLite: sirve index.db.zst (+ .sig) y, opcionalmente, también index.json.
+func mirrorDB(t *testing.T, db, js string, hits *[]string) *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*hits = append(*hits, filepath.Base(r.URL.Path))
+		switch filepath.Base(r.URL.Path) {
+		case "index.db.zst":
+			w.Write([]byte(db))
+		case "index.db.zst.sig", "index.json.sig":
+			w.Write([]byte("firma"))
+		case "index.json":
+			if js == "" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Write([]byte(js))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestSyncPrefiereSQLite(t *testing.T) {
+	var hits []string
+	srv := mirrorDB(t, "GOODDB", "GOOD", &hits)
+	root := t.TempDir()
+	e := newEnv(t, root, srv.URL)
+	if err := e.SyncAll(context.Background(), &cli.Command{Op: 'S', Refresh: true}, root); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(hits, ",") != "index.db.zst,index.db.zst.sig" {
+		t.Fatalf("peticiones: %v (no debía tocar index.json)", hits)
+	}
+}
+
+func TestSyncSQLiteRechazadoPorElMotorCaeAlJSON(t *testing.T) {
+	var hits []string
+	srv := mirrorDB(t, "VIEJO-ESQUEMA", "GOOD", &hits)
+	root := t.TempDir()
+	e := newEnv(t, root, srv.URL)
+	if err := e.SyncAll(context.Background(), &cli.Command{Op: 'S', Refresh: true}, root); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(hits, ",") != "index.db.zst,index.db.zst.sig,index.json,index.json.sig" {
+		t.Fatalf("peticiones: %v", hits)
+	}
+}
+
+func TestSyncSQLiteYJSONMalosFalla(t *testing.T) {
+	var hits []string
+	srv := mirrorDB(t, "MALO", "MALO", &hits)
+	root := t.TempDir()
+	e := newEnv(t, root, srv.URL)
+	if err := e.SyncAll(context.Background(), &cli.Command{Op: 'S', Refresh: true}, root); err == nil {
+		t.Fatal("debió fallar")
+	}
+}
+
+func TestSyncMirrorCaidaNoPruebaElJSONDeLaMismaMirror(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	url := dead.URL
+	dead.Close()
+	var hits []string
+	good := mirrorDB(t, "GOODDB", "GOOD", &hits)
+	root := t.TempDir()
+	e := newEnv(t, root, url, good.URL)
+	if err := e.SyncAll(context.Background(), &cli.Command{Op: 'S', Refresh: true}, root); err != nil {
+		t.Fatal(err)
 	}
 }

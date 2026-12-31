@@ -39,6 +39,17 @@ impl Reporter {
             let _ = writeln!(o, "{repo}/{} {}", e.name, e.version);
         }
     }
+    /// Como `plan`, para un paquete que entra porque otro lo necesita (`required_by`).
+    pub fn plan_dep(&self, repo: &str, e: &crate::index::Entry, installed: Option<&str>, required_by: &str) {
+        let out = std::io::stdout();
+        let mut o = out.lock();
+        if self.json {
+            let _ = writeln!(o, "{}", json!({"t":"plan","repo":repo,"id":e.name,"package_kind":e.package_kind,"version":e.version,"file":e.file,
+                "size":e.size,"developer":e.developer,"installed":installed,"required_by":required_by}));
+        } else {
+            let _ = writeln!(o, "{repo}/{} {} (dependencia de {required_by})", e.name, e.version);
+        }
+    }
     /// Registro estructurado de un paquete instalado (para -Q).
     pub fn package(&self, rec: &crate::db::Record, extra_files: Option<&[String]>) {
         let out = std::io::stdout();

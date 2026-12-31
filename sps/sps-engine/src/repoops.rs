@@ -3,7 +3,7 @@
 //!   `plan`          relee el índice guardado (firma, vigencia) y decide qué versión de qué repo se instalaría
 //!   `install_repo`  verifica el .sps descargado contra el índice (tamaño, SHA-256, firma del desarrollador exacta,
 //!                   clave no revocada) y que su manifiesto coincida con la entrada del índice, y solo entonces instala.
-use crate::{bail, db::{Db, Record}, error::Result, index::{self, Entry, Index}, ops::Ctx, pkg, sign};
+use crate::{bail, db::{Db, Record}, deps, error::Result, index::{self, Entry, Index}, ops::Ctx, pkg, sign};
 use std::{cmp::Ordering, fs, io::Write, path::Path};
 
 fn valid_repo(r: &str) -> Result<()> {
@@ -17,11 +17,11 @@ fn valid_repo(r: &str) -> Result<()> {
 pub fn load_index(c: &Ctx, repo: &str, ring: &sign::Keyring, now: u64) -> Result<Index> {
     valid_repo(repo)?;
     let dir = c.root.join("var/lib/sps/sync").join(repo);
-    let (ib, sb) = match (fs::read(dir.join("index.json")), fs::read(dir.join("index.json.sig"))) {
-        (Ok(i), Ok(s)) => (i, s),
-        _ => bail!("no hay índice de '{repo}': ejecute primero 'sps -Sy'"),
-    };
-    index::parse_verified(&ib, &sb, ring, now).map_err(|e| crate::error::Error(format!("{repo}: {e} (ejecute 'sps -Sy')")))
+    match index::load_stored(&dir, ring, now) {
+        Ok(Some(i)) => Ok(i),
+        Ok(None) => bail!("no hay índice de '{repo}': ejecute primero 'sps -Sy'"),
+        Err(e) => Err(crate::error::Error(format!("{repo}: {e} (ejecute 'sps -Sy')"))),
+    }
 }
 
 /// Compara versiones: trozos separados por . - + _ ; numérico contra numérico por valor; un trozo alfabético extra
@@ -75,16 +75,37 @@ fn resolve<'a>(idxs: &'a [(String, Index)], name: &str, ver: Option<&str>) -> Re
     bail!("no se encontró el paquete '{name}' en los repositorios sincronizados")
 }
 
-/// `sps -S`/`-Su`: emite un evento `plan` por cada paquete a instalar.
+/// Emite primero las dependencias que faltan (en orden de instalación) y después el paquete.
+#[allow(clippy::too_many_arguments)]
+fn plan_with_deps(c: &Ctx, idxs: &[(String, Index)], installed: deps::InstalledFn, chosen: &mut deps::Chosen, seen: &mut std::collections::BTreeSet<String>,
+    repo: &str, e: &Entry, inst: Option<&str>, by: &str) -> Result<()> {
+    for p in deps::expand(idxs, installed, chosen, e, by)? {
+        if seen.insert(p.entry.name.clone()) {
+            c.rep.plan_dep(&p.repo, &p.entry, p.installed.as_deref(), &p.required_by);
+        }
+    }
+    c.rep.plan(repo, e, inst);
+    Ok(())
+}
+
+/// `sps -S`/`-Su`: emite un evento `plan` por cada paquete a instalar (las dependencias, antes del paquete que las pide).
 pub fn plan(c: &Ctx, repos: &[String], ring: &sign::Keyring, targets: &[String], upgrade: bool, now: u64) -> Result<()> {
     if repos.is_empty() { bail!("falta --repo"); }
     let idxs = repos.iter().map(|r| Ok((r.clone(), load_index(c, r, ring, now)?))).collect::<Result<Vec<_>>>()?;
     let db = Db::open(&c.db_path())?;
+    let installed = |id: &str| db.get(id).map(|r| (r.package_kind.clone(), r.version.clone()));
+    let mut chosen = deps::Chosen::new();
     let mut seen = std::collections::BTreeSet::new();
     for t in targets {
         let (n, v) = split_target(t)?;
         let (repo, e) = resolve(&idxs, n, v)?;
-        if !seen.insert(e.name.clone()) { continue; }
+        if !seen.insert(e.name.clone()) {
+            // Ya entró como dependencia de otro: sirve solo si es la misma versión.
+            if let Some((cv, who)) = chosen.get(&e.name) {
+                if cv != &e.version { bail!("conflicto: se pide {} {} pero {who} ya lleva la {cv}", e.name, e.version); }
+            }
+            continue;
+        }
         if let Some(r) = db.get(n) {
             if r.package_kind != e.package_kind {
                 bail!("'{n}' está instalado como {} y el repositorio lo ofrece como {}: elimínelo antes", r.package_kind, e.package_kind);
@@ -95,7 +116,7 @@ pub fn plan(c: &Ctx, repos: &[String], ring: &sign::Keyring, targets: &[String],
             Some(iv) if iv == e.version => c.rep.warn(format!("{n} {iv} ya está instalado: se reinstalará")),
             _ => {}
         }
-        c.rep.plan(repo, e, inst);
+        plan_with_deps(c, &idxs, &installed, &mut chosen, &mut seen, repo, e, inst, "(pedido)")?;
     }
     if upgrade {
         for r in db.list() {
@@ -104,7 +125,7 @@ pub fn plan(c: &Ctx, repos: &[String], ring: &sign::Keyring, targets: &[String],
             let Ok((repo, e)) = resolve(&idxs, &r.id, None) else { continue };
             if vercmp(&e.version, &r.version) == Ordering::Greater {
                 seen.insert(r.id.clone());
-                c.rep.plan(repo, e, Some(&r.version));
+                plan_with_deps(c, &idxs, &installed, &mut chosen, &mut seen, repo, e, Some(&r.version), "(actualización)")?;
             }
         }
     }
@@ -151,7 +172,12 @@ pub fn install_repo(c: &Ctx, repo: &str, dir: &Path, targets: &[String], repo_ri
         if msha != e.manifest_sha256.to_ascii_lowercase() {
             bail!("{}: el hash del manifiesto no coincide con el índice", e.file);
         }
+        // Las dependencias las firma el desarrollador (manifiesto); el índice solo las copia: deben ser idénticas.
+        if m.dependencies != e.dependencies {
+            bail!("{}: las dependencias del manifiesto {:?} no coinciden con las del índice {:?}", e.file, m.dependencies, e.dependencies);
+        }
         let mut db = Db::open(&c.db_path())?;
+        deps::check_installed(&db, &m.dependencies)?;
         match db.get(&m.id) {
             Some(old) if old.package_kind != m.package_kind => {
                 bail!("{} cambió de tipo ({} -> {}): elimínelo antes de instalar la nueva versión", m.id, old.package_kind, m.package_kind)

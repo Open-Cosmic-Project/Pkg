@@ -78,7 +78,7 @@ fn evil(m: &Manifest, ents: &[Raw]) -> (TempDir, PathBuf) {
 }
 
 fn fe(path: &str, data: &str) -> FileEntry { FileEntry { path: path.into(), kind: "file".into(), mode: 0o644, size: data.len() as u64, sha256: sha(data) } }
-fn man(files: Vec<FileEntry>) -> Manifest { Manifest { format: 1, id: "mal".into(), package_kind: "app".into(), version: "1".into(), arch: "any".into(), meta: Default::default(), files } }
+fn man(files: Vec<FileEntry>) -> Manifest { Manifest { format: 1, id: "mal".into(), package_kind: "app".into(), version: "1".into(), arch: "any".into(), meta: Default::default(), dependencies: vec![], files } }
 const REG: tar::EntryType = tar::EntryType::Regular;
 
 #[test]

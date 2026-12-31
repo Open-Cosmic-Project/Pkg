@@ -1,6 +1,8 @@
 pub mod db;
+pub mod deps;
 pub mod error;
 pub mod index;
+pub mod indexdb;
 pub mod manifest;
 pub mod pkg;
 pub mod report;

@@ -8,7 +8,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{fs, io::Read, path::Path};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Entry {
     pub name: String,
     /// `app` | `tool` | `library`. Obligatorio (índice formato 2): el cliente compara este valor con el del manifiesto firmado.
@@ -20,9 +20,13 @@ pub struct Entry {
     pub manifest_sha256: String,
     pub tag: String,
     pub developer: String,
+    /// Dependencias del paquete (`nombre`, `nombre>=v`, `nombre<v`), copiadas del manifiesto. Opcional en el índice;
+    /// al instalar se comprueba que coincidan EXACTAMENTE con las del manifiesto firmado por el desarrollador.
+    #[serde(default)]
+    pub dependencies: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 pub struct Index {
     pub format: u32,
     pub channel: String,
@@ -78,10 +82,19 @@ fn sha256_file(p: &Path) -> Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
-/// Etapa 1. Verifica los BYTES del índice y devuelve el índice ya confiable (se parsea el mismo buffer que se verificó).
-pub fn parse_verified(index_bytes: &[u8], sig_bytes: &[u8], repo_keys: &Keyring, now: u64) -> Result<Index> {
-    repo_keys.verify_bytes_as(index_bytes, sig_bytes, None, now).map_err(|e| crate::error::Error(format!("índice: {e}")))?;
-    let idx: Index = serde_json::from_slice(index_bytes)?;
+impl Index {
+    /// `revoked_keys` es un conjunto: el SQLite lo guarda ordenado y sin repetidos, así que para comparar dos índices
+    /// hay que normalizar antes.
+    pub fn canonical(mut self) -> Index {
+        for k in self.revoked_keys.iter_mut() { *k = k.to_ascii_uppercase(); }
+        self.revoked_keys.sort();
+        self.revoked_keys.dedup();
+        self
+    }
+}
+
+/// Comprobaciones de contenido comunes al índice JSON y al SQLite (la firma ya está verificada).
+pub fn validate(idx: &Index, now: u64) -> Result<()> {
     if idx.format != 2 {
         bail!("formato de índice {} no soportado (se espera 2: con package_kind)", idx.format);
     }
@@ -95,6 +108,7 @@ pub fn parse_verified(index_bytes: &[u8], sig_bytes: &[u8], repo_keys: &Keyring,
             bail!("nombre de archivo no permitido en el índice: '{}'", e.file);
         }
         crate::manifest::valid_kind(&e.package_kind).map_err(|er| crate::error::Error(format!("índice: {} {}: {er}", e.name, e.version)))?;
+        crate::deps::parse_all(&e.dependencies).map_err(|er| crate::error::Error(format!("índice: {} {}: {er}", e.name, e.version)))?;
         // Un nombre, un solo tipo: una app y una herramienta no pueden llamarse igual (evita confusiones y typosquatting entre tipos).
         if let Some(prev) = kind_of.insert(&e.name, &e.package_kind) {
             if prev != e.package_kind {
@@ -102,6 +116,14 @@ pub fn parse_verified(index_bytes: &[u8], sig_bytes: &[u8], repo_keys: &Keyring,
             }
         }
     }
+    Ok(())
+}
+
+/// Etapa 1. Verifica los BYTES del índice y devuelve el índice ya confiable (se parsea el mismo buffer que se verificó).
+pub fn parse_verified(index_bytes: &[u8], sig_bytes: &[u8], repo_keys: &Keyring, now: u64) -> Result<Index> {
+    repo_keys.verify_bytes_as(index_bytes, sig_bytes, None, now).map_err(|e| crate::error::Error(format!("índice: {e}")))?;
+    let idx: Index = serde_json::from_slice(index_bytes)?;
+    validate(&idx, now)?;
     Ok(idx)
 }
 
@@ -123,8 +145,15 @@ pub fn verify_package(idx: &Index, e: &Entry, file: &Path, sig: &Path, dev_keys:
 }
 
 /// Verifica una carpeta completa (index.json, index.json.sig, .sps y .sig): útil para una mirror local o pruebas.
+/// Si también hay `index.db.zst`, se verifica y debe describir EXACTAMENTE el mismo índice que el JSON.
 pub fn verify_dir(dir: &Path, repo_keys: &Keyring, dev_keys: &Keyring, now: u64) -> Result<Index> {
     let idx = parse_verified(&fs::read(dir.join("index.json"))?, &read_sig(&dir.join("index.json.sig"))?, repo_keys, now)?;
+    if dir.join("index.db.zst").exists() {
+        let dbi = crate::indexdb::parse_verified_db(&fs::read(dir.join("index.db.zst"))?, &read_sig(&dir.join("index.db.zst.sig"))?, repo_keys, now)?;
+        if dbi.canonical() != idx_canon(&fs::read(dir.join("index.json"))?)? {
+            bail!("index.db.zst no describe lo mismo que index.json (generado de otro momento o alterado)");
+        }
+    }
     for e in &idx.packages {
         let f = dir.join(crate::manifest::kind_repo_dir(&e.package_kind)).join(&e.file);
         let mut sig = f.clone().into_os_string();
@@ -142,35 +171,69 @@ fn read_sig(p: &Path) -> Result<Vec<u8>> {
     }
 }
 
-/// `sps -Sy`: verifica el índice descargado en `src` y SOLO si es válido lo guarda en `dest` (index.json + index.json.sig)
-/// con rename atómico. Se escriben los mismos bytes que se verificaron. Si falla, `dest` queda intacto.
+fn idx_canon(b: &[u8]) -> Result<Index> { Ok(serde_json::from_slice::<Index>(b)?.canonical()) }
+
+const DB_FILES: [&str; 2] = ["index.db.zst", "index.db.zst.sig"];
+const JSON_FILES: [&str; 2] = ["index.json", "index.json.sig"];
+
+/// Índice guardado, con la firma verificada pero SIN comprobar vigencia ni contenido (solo para el anti-rollback).
+fn stored_unvalidated(dir: &Path, repo_keys: &Keyring, now: u64) -> Option<Index> {
+    if let (Ok(z), Ok(s)) = (fs::read(dir.join("index.db.zst")), fs::read(dir.join("index.db.zst.sig"))) {
+        return crate::indexdb::parse_signed_unvalidated(&z, &s, repo_keys, now).ok();
+    }
+    let (b, s) = (fs::read(dir.join("index.json")).ok()?, fs::read(dir.join("index.json.sig")).ok()?);
+    repo_keys.verify_bytes_as(&b, &s, None, now).ok()?;
+    serde_json::from_slice(&b).ok()
+}
+
+/// Índice guardado por `sps -Sy`, vuelto a verificar ahora (firma, vigencia y contenido). Prefiere el SQLite;
+/// `None` si no hay ninguno de los dos.
+pub fn load_stored(dir: &Path, repo_keys: &Keyring, now: u64) -> Result<Option<Index>> {
+    if let (Ok(z), Ok(s)) = (fs::read(dir.join("index.db.zst")), fs::read(dir.join("index.db.zst.sig"))) {
+        return crate::indexdb::parse_verified_db(&z, &s, repo_keys, now).map(Some);
+    }
+    match (fs::read(dir.join("index.json")), fs::read(dir.join("index.json.sig"))) {
+        (Ok(i), Ok(s)) => parse_verified(&i, &s, repo_keys, now).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// `sps -Sy`: verifica el índice descargado en `src` y SOLO si es válido lo guarda en `dest` con rename atómico.
+/// `src` trae `index.db.zst` + `.sig` (preferido) o `index.json` + `.sig`. Se escriben los mismos bytes que se verificaron.
+/// Si falla, `dest` queda intacto. Al guardar una forma se borra la otra, para que nunca convivan dos versiones.
 pub fn sync_index(src: &Path, repo_keys: &Keyring, dest: &Path, now: u64) -> Result<Index> {
-    let ib = fs::read(src.join("index.json"))?;
-    let sb = read_sig(&src.join("index.json.sig"))?;
-    let idx = parse_verified(&ib, &sb, repo_keys, now)?;
+    let use_db = src.join("index.db.zst").exists();
+    let (idx, files, stale) = if use_db {
+        let (zb, sb) = (fs::read(src.join("index.db.zst"))?, read_sig(&src.join("index.db.zst.sig"))?);
+        let idx = crate::indexdb::parse_signed_unvalidated(&zb, &sb, repo_keys, now)?;
+        validate(&idx, now)?;
+        (idx, [("index.db.zst.sig", sb), ("index.db.zst", zb)], JSON_FILES)
+    } else {
+        let (ib, sb) = (fs::read(src.join("index.json"))?, read_sig(&src.join("index.json.sig"))?);
+        (parse_verified(&ib, &sb, repo_keys, now)?, [("index.json.sig", sb), ("index.json", ib)], DB_FILES)
+    };
     // Anti-rollback del índice: una mirror atrasada (o maliciosa) puede servir un índice viejo con firma válida.
-    // Se compara con el que ya tenemos guardado, si su firma sigue siendo válida y es del mismo canal y arquitectura
-    // (cambiar de canal sí está permitido). Un índice igual de reciente se acepta.
-    if let (Ok(ob), Ok(osb)) = (fs::read(dest.join("index.json")), fs::read(dest.join("index.json.sig"))) {
-        if repo_keys.verify_bytes_as(&ob, &osb, None, now).is_ok() {
-            if let Ok(old) = serde_json::from_slice::<Index>(&ob) {
-                if old.channel == idx.channel && old.arch == idx.arch {
-                    if let (Ok(o), Ok(n)) = (parse_utc(&old.generated_at), parse_utc(&idx.generated_at)) {
-                        if n < o {
-                            bail!("el índice ofrecido ({}) es más viejo que el que ya tienes ({}); la mirror está atrasada o intenta un rollback", idx.generated_at, old.generated_at);
-                        }
-                    }
+    // Se compara con el que ya tenemos guardado (en cualquiera de sus dos formas), si su firma sigue siendo válida y es
+    // del mismo canal y arquitectura (cambiar de canal sí está permitido). Un índice igual de reciente se acepta.
+    if let Some(old) = stored_unvalidated(dest, repo_keys, now) {
+        if old.channel == idx.channel && old.arch == idx.arch {
+            if let (Ok(o), Ok(n)) = (parse_utc(&old.generated_at), parse_utc(&idx.generated_at)) {
+                if n < o {
+                    bail!("el índice ofrecido ({}) es más viejo que el que ya tienes ({}); la mirror está atrasada o intenta un rollback", idx.generated_at, old.generated_at);
                 }
             }
         }
     }
     fs::create_dir_all(dest)?;
-    for (name, bytes) in [("index.json.sig", &sb), ("index.json", &ib)] {
+    for (name, bytes) in &files {
         let mut t = tempfile::NamedTempFile::new_in(dest)?;
         std::io::Write::write_all(&mut t, bytes)?;
         t.as_file().sync_all()?;
         fs::set_permissions(t.path(), <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644))?;
         t.persist(dest.join(name)).map_err(|e| e.error)?;
+    }
+    for f in stale {
+        let _ = fs::remove_file(dest.join(f));
     }
     Ok(idx)
 }

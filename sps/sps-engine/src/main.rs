@@ -1,5 +1,5 @@
 //! sps-engine: motor de SPS (formato, firmas, instalación). La CLI de usuario (Go) lo invoca como subproceso.
-use sps_engine::{error::Error, index, ops, repoops, report::Reporter, sign};
+use sps_engine::{error::Error, index, indexdb, ops, repoops, report::Reporter, sign};
 use std::{path::PathBuf, process::ExitCode};
 
 struct Args {
@@ -133,6 +133,14 @@ fn run(a: Args) -> Result<(), Error> {
             if a.rest.is_empty() { return Err(Error("install-repo necesita al menos 'nombre=versión'".into())); }
             let devs = sign::Keyring::load(&a.keys.clone().unwrap_or_else(|| c.default_keys()))?;
             repoops::install_repo(&c, &a.repos[0], &need(&a.src, "--src")?, &a.rest, &repo_ring(&a)?, &devs, now)
+        }
+        // Servidor: index.json (sin firmar) -> index.db.zst (SQLite + zstd). Después se firma ese archivo con la clave del repo.
+        "make-db" => {
+            let src = need(&a.src, "--src")?;
+            let out = need(&a.out, "--out")?;
+            let idx = indexdb::make_db(&src, &out, a.level.clamp(1, 22))?;
+            c.rep.step(format!("{}: {} paquete(s) en {} bytes", out.display(), idx.packages.len(), std::fs::metadata(&out)?.len()));
+            Ok(())
         }
         // Verifica una carpeta completa (índice + todos los .sps): mirror local, CI o pruebas.
         "verify-repo" => {

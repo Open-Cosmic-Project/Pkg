@@ -75,6 +75,9 @@ pub struct Manifest {
     pub arch: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub meta: BTreeMap<String, serde_json::Value>,
+    /// Bibliotecas que el paquete necesita: `nombre`, `nombre>=versión` o `nombre<versión` (ver `deps.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<String>,
     pub files: Vec<FileEntry>,
 }
 
@@ -189,6 +192,11 @@ impl Manifest {
         valid_arch(&self.arch)?;
         valid_kind(&self.package_kind)?;
         self.validate_meta_for_kind()?;
+        for d in crate::deps::parse_all(&self.dependencies)? {
+            if d.name == self.id {
+                bail!("el paquete {:?} no puede depender de sí mismo", self.id);
+            }
+        }
         let mut kinds: BTreeMap<&str, &str> = BTreeMap::new();
         let mut folded: BTreeMap<String, &str> = BTreeMap::new();
         let mut total: u64 = 0;
@@ -265,6 +273,7 @@ mod path_tests {
             arch: "any".into(),
             files: paths.iter().map(|p| FileEntry { path: (*p).into(), kind: "dir".into(), size: 0, sha256: String::new(), mode: 0o755 }).collect(),
             meta: BTreeMap::new(),
+            dependencies: vec![],
         };
         assert!(mk(&["Foo", "foo"]).validate(1 << 20).is_err());
         assert!(mk(&["foo", "bar"]).validate(1 << 20).is_ok());
@@ -283,6 +292,7 @@ mod kind_tests {
             version: "1".into(),
             arch: "any".into(),
             meta: meta.iter().map(|(k, v)| ((*k).to_string(), serde_json::Value::String((*v).to_string()))).collect(),
+            dependencies: vec![],
             files: vec![],
         }
     }
