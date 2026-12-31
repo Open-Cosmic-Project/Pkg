@@ -25,13 +25,22 @@ func fakeRepoEngine(t *testing.T, dir string) string {
 	p := filepath.Join(dir, "fake-engine")
 	script := `#!/bin/sh
 cmd="$1"; shift
-src=""; target=""
+src=""; target=""; info=""
 while [ $# -gt 0 ]; do
-  case "$1" in --src) src="$2" ;; --) target="$2" ;; esac
+  case "$1" in --src) src="$2" ;; --info) info=1 ;; --) target="$2" ;; esac
   shift
 done
 case "$cmd" in
 plan) ` + fakePlan + `; exit 0 ;;
+catalog)
+  [ "$target" = nada ] && exit 0
+  if [ -n "$info" ]; then
+    echo '{"t":"cat","repo":"main","id":"beta","package_kind":"tool","version":"1.5","size":2048,"developer":"ABC","dependencies":["libx>=1.0","liby"],"installed":"1.0"}'
+  else
+    echo '{"t":"cat","repo":"main","id":"alfa","package_kind":"app","version":"2.0","size":4}'
+    echo '{"t":"cat","repo":"main","id":"beta","package_kind":"tool","version":"1.5","size":4,"installed":"1.0"}'
+  fi
+  exit 0 ;;
 install-repo)
   id="${target%%=*}"; ver="${target##*=}"
   f="$src/$id-$ver-arm64.sps"
@@ -189,5 +198,60 @@ func TestRenderPkgQueryUnchanged(t *testing.T) {
 	r(engine.Event{T: "pkg", ID: "sps", Version: "0.3.1"})
 	if out.String() != "sps 0.3.1\n" {
 		t.Fatalf("%q", out.String())
+	}
+}
+
+func runCatalog(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	root := t.TempDir()
+	env, out, _ := repoEnv(t, root, nil, "http://unused.invalid")
+	c, err := cli.Parse(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = env.RunRepo(context.Background(), c, root)
+	return out.String(), err
+}
+
+func TestCatalogSearchListsLikePacman(t *testing.T) {
+	out, err := runCatalog(t, "-Ss", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"main/alfa 2.0\n", "main/beta 1.5 [tool] [instalado]\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("falta %q en:\n%s", want, out)
+		}
+	}
+}
+
+func TestCatalogQuietPrintsOnlyNames(t *testing.T) {
+	for _, args := range [][]string{{"-Ssq", "a"}, {"-Sq"}} {
+		out, err := runCatalog(t, args...)
+		if err != nil || out != "alfa\nbeta\n" {
+			t.Errorf("%v: %q, %v", args, out, err)
+		}
+	}
+}
+
+func TestCatalogInfoShowsDetails(t *testing.T) {
+	out, err := runCatalog(t, "-Si", "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Nombre                 : beta", "Versión                : 1.5", "Tipo                   : tool",
+		"Depende de             : libx>=1.0  liby", "Instalado              : sí (1.0)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("falta %q en:\n%s", want, out)
+		}
+	}
+}
+
+func TestCatalogNoMatchAndBadUsage(t *testing.T) {
+	if _, err := runCatalog(t, "-Ss", "nada"); err == nil || !strings.Contains(err.Error(), "ningún paquete coincide") {
+		t.Errorf("sin resultados debe fallar como pacman: %v", err)
+	}
+	if _, err := runCatalog(t, "-Si"); err == nil {
+		t.Error("-Si sin paquete debe fallar")
 	}
 }

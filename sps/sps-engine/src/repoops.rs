@@ -132,6 +132,49 @@ pub fn plan(c: &Ctx, repos: &[String], ring: &sign::Keyring, targets: &[String],
     Ok(())
 }
 
+/// Un resultado de `-Ss`/`-Si`/`-Sq`: el repositorio, la entrada del índice y la versión instalada, si la hay.
+pub struct Hit { pub repo: String, pub entry: Entry, pub installed: Option<String> }
+
+/// `sps -Ss/-Si/-Sq`: consulta los índices ya sincronizados (y vueltos a verificar). Una entrada por (repo, nombre), con la
+/// versión más alta, ordenada por nombre. `info == false`: `patterns` son trozos del nombre (todos deben aparecer, sin
+/// distinguir mayúsculas; vacío = todo el catálogo). `info == true`: `patterns` son nombres exactos y todos deben existir.
+pub fn catalog_query(c: &Ctx, repos: &[String], ring: &sign::Keyring, patterns: &[String], info: bool, now: u64) -> Result<Vec<Hit>> {
+    if repos.is_empty() { bail!("falta --repo"); }
+    if info && patterns.is_empty() { bail!("-Si necesita al menos un nombre de paquete"); }
+    let idxs = repos.iter().map(|r| Ok((r.clone(), load_index(c, r, ring, now)?))).collect::<Result<Vec<_>>>()?;
+    let db = Db::open(&c.db_path())?;
+    let mk = |repo: &str, e: &Entry| Hit { repo: repo.to_string(), entry: e.clone(), installed: db.get(&e.name).map(|r| r.version.clone()) };
+    let mut out = vec![];
+    if info {
+        for n in patterns {
+            crate::manifest::valid_id(n)?;
+            let (repo, e) = resolve(&idxs, n, None)?;
+            out.push(mk(repo, e));
+        }
+        return Ok(out);
+    }
+    let pats: Vec<String> = patterns.iter().map(|p| p.to_lowercase()).collect();
+    for (repo, idx) in &idxs {
+        let mut best: std::collections::BTreeMap<&str, &Entry> = Default::default();
+        for e in &idx.packages {
+            let lower = e.name.to_lowercase();
+            if !pats.iter().all(|p| lower.contains(p.as_str())) { continue; }
+            match best.get(e.name.as_str()) {
+                Some(b) if vercmp(&b.version, &e.version) != Ordering::Less => {}
+                _ => { best.insert(e.name.as_str(), e); }
+            }
+        }
+        out.extend(best.values().map(|e| mk(repo, e)));
+    }
+    Ok(out)
+}
+
+/// Igual que `catalog_query`, pero emitiendo los resultados (eventos `cat` en --json).
+pub fn catalog(c: &Ctx, repos: &[String], ring: &sign::Keyring, patterns: &[String], info: bool, now: u64) -> Result<()> {
+    for h in catalog_query(c, repos, ring, patterns, info, now)? { c.rep.catalog(&h.repo, &h.entry, h.installed.as_deref()); }
+    Ok(())
+}
+
 /// Instala `targets` ("nombre=versión", versión obligatoria) desde `dir`, donde la CLI dejó `<archivo>.sps` y `<archivo>.sps.sig`.
 pub fn install_repo(c: &Ctx, repo: &str, dir: &Path, targets: &[String], repo_ring: &sign::Keyring, dev_ring: &sign::Keyring, now: u64) -> Result<()> {
     if dev_ring.is_empty() {

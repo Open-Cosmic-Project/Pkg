@@ -31,6 +31,7 @@ type Event struct {
 	Size          uint64   `json:"size"`
 	Developer     string   `json:"developer"`
 	Installed     string   `json:"installed"`
+	Dependencies  []string `json:"dependencies"`
 }
 
 // Locate busca el motor: $SPS_ENGINE, junto al ejecutable y, por último, /usr/libexec/sps.

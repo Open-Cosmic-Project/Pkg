@@ -37,7 +37,7 @@ func kindDir(kind string) (string, error) {
 // Esta capa solo mueve bytes: nunca decide qué es de confianza.
 func (e Env) RunRepo(ctx context.Context, c *cli.Command, root string) error {
 	if c.Search || c.Info || c.Quiet {
-		return errors.New("-Ss, -Si y -Sq (buscar/consultar el repositorio) llegan con la base SQLite del catálogo")
+		return e.RunCatalog(ctx, c, root)
 	}
 	if len(c.Targets) == 0 && !c.SysUpgrade {
 		return errors.New("-S necesita al menos un paquete (o -u para actualizar todo)")
@@ -243,4 +243,78 @@ func (e Env) download(ctx context.Context, hc *http.Client, cfg Config, p engine
 		last = errors.New("no hay más mirrors")
 	}
 	return 0, last
+}
+
+// RunCatalog implementa -Ss <texto>, -Si <paquete> y -Sq (solo nombres; sin -s ni -i lista todo el catálogo).
+// Solo lee los índices ya sincronizados: el motor los vuelve a verificar y la CLI únicamente da formato.
+func (e Env) RunCatalog(ctx context.Context, c *cli.Command, root string) error {
+	if c.Info && c.Search {
+		return errors.New("-Ss y -Si no se pueden combinar")
+	}
+	if c.Info && len(c.Targets) == 0 {
+		return errors.New("-Si necesita al menos un paquete")
+	}
+	if c.Refresh {
+		if err := e.SyncAll(ctx, c, root); err != nil {
+			return err
+		}
+	}
+	cfg, err := LoadConfig(root)
+	if err != nil {
+		return err
+	}
+	pa := []string{"catalog", "--root", root}
+	for _, r := range cfg.Repos {
+		pa = append(pa, "--repo", r)
+	}
+	if c.RepoKeys != "" {
+		pa = append(pa, "--repo-keys", c.RepoKeys)
+	}
+	if c.Info {
+		pa = append(pa, "--info")
+	}
+	pa = append(pa, append([]string{"--"}, c.Targets...)...)
+	found := 0
+	show := e.renderer(c, 0)
+	err = engine.Run(ctx, e.Engine, pa, e.Stderr, func(ev engine.Event) {
+		if ev.T != "cat" {
+			show(ev)
+			return
+		}
+		found++
+		switch {
+		case c.Quiet:
+			e.UI.Raw("%s", ev.ID)
+		case c.Info:
+			deps := "ninguna"
+			if len(ev.Dependencies) > 0 {
+				deps = strings.Join(ev.Dependencies, "  ")
+			}
+			state := "no"
+			if ev.Installed != "" {
+				state = "sí (" + ev.Installed + ")"
+			}
+			for _, kv := range [][2]string{{"Repositorio", ev.Repo}, {"Nombre", ev.ID}, {"Versión", ev.Version}, {"Tipo", ev.PackageKind},
+				{"Depende de", deps}, {"Tamaño de la descarga", ui.Size(ev.Size)}, {"Desarrollador", ev.Developer}, {"Instalado", state}} {
+				e.UI.Raw("%-22s : %s", kv[0], kv[1])
+			}
+			e.UI.Raw("")
+		default:
+			line := fmt.Sprintf("%s/%s %s", ev.Repo, e.UI.Bold(ev.ID), ev.Version)
+			if ev.PackageKind != "app" {
+				line += " [" + ev.PackageKind + "]"
+			}
+			if ev.Installed != "" {
+				line += " [instalado]"
+			}
+			e.UI.Raw("%s", line)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if found == 0 && !c.Info {
+		return errors.New("ningún paquete coincide")
+	}
+	return nil
 }

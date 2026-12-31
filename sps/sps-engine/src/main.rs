@@ -21,6 +21,7 @@ struct Args {
     level: i32,
     allow_unsigned: bool,
     list: bool,
+    info: bool,
     rest: Vec<String>,
 }
 
@@ -29,7 +30,7 @@ fn parse(argv: Vec<String>) -> Result<Args, Error> {
     let cmd = it.next().ok_or_else(|| Error("falta el subcomando (build|sign|install|remove|query|keygen|sync|verify-repo)".into()))?;
     let mut a = Args { cmd, json: false, root: PathBuf::from("/"), src: None, out: None, file: None, key: None, keys: None,
         repo_keys: None, repo: None, repos: vec![], upgrade: false, now: None,
-        uid: None, pass_env: None, level: 10, allow_unsigned: false, list: false, rest: vec![] };
+        uid: None, pass_env: None, level: 10, allow_unsigned: false, list: false, info: false, rest: vec![] };
     let mut only_rest = false;
     while let Some(x) = it.next() {
         if only_rest || !x.starts_with("--") { a.rest.push(x); continue; }
@@ -39,6 +40,7 @@ fn parse(argv: Vec<String>) -> Result<Args, Error> {
             "--json" => a.json = true,
             "--allow-unsigned" => a.allow_unsigned = true,
             "--list" => a.list = true,
+            "--info" => a.info = true,
             "--root" => a.root = val("--root")?.into(),
             "--src" => a.src = Some(val("--src")?.into()),
             "--out" => a.out = Some(val("--out")?.into()),
@@ -127,6 +129,8 @@ fn run(a: Args) -> Result<(), Error> {
         }
         // sps -S: qué se instalaría (eventos `plan`). Lee los índices guardados por -Sy y los vuelve a verificar.
         "plan" => repoops::plan(&c, &a.repos, &repo_ring(&a)?, &a.rest, a.upgrade, now),
+        // sps -Ss/-Si/-Sq: consulta el catálogo de los índices guardados (nada de red ni de escritura).
+        "catalog" => repoops::catalog(&c, &a.repos, &repo_ring(&a)?, &a.rest, a.info, now),
         // sps -S: instala "nombre=versión" desde `--src` (la CLI dejó allí .sps y .sps.sig) tras verificarlo contra el índice.
         "install-repo" => {
             if a.repos.len() != 1 { return Err(Error("install-repo necesita exactamente un --repo".into())); }

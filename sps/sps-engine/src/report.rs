@@ -50,6 +50,17 @@ impl Reporter {
             let _ = writeln!(o, "{repo}/{} {} (dependencia de {required_by})", e.name, e.version);
         }
     }
+    /// Entrada del catálogo de un repositorio (`sps -Ss/-Si/-Sq`).
+    pub fn catalog(&self, repo: &str, e: &crate::index::Entry, installed: Option<&str>) {
+        let out = std::io::stdout();
+        let mut o = out.lock();
+        if self.json {
+            let _ = writeln!(o, "{}", json!({"t":"cat","repo":repo,"id":e.name,"package_kind":e.package_kind,"version":e.version,"size":e.size,
+                "developer":e.developer,"dependencies":e.dependencies,"installed":installed}));
+        } else {
+            let _ = writeln!(o, "{repo}/{} {} [{}]", e.name, e.version, e.package_kind);
+        }
+    }
     /// Registro estructurado de un paquete instalado (para -Q).
     pub fn package(&self, rec: &crate::db::Record, extra_files: Option<&[String]>) {
         let out = std::io::stdout();
