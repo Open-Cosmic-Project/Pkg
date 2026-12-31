@@ -9,8 +9,10 @@ Gestor de paquetes de CosmicOS.
 Un paquete `.sps` es un binario nativo más un `Manifest.json` con permisos y bibliotecas mínimas. Para crear uno:
 
 ```sh
-sps --create-package <nombre> <directorio>
+sps -B <nombre> <directorio>
 ```
+
+lo de `-B` es por `--build-package` :3
 
 ## Compilar
 
